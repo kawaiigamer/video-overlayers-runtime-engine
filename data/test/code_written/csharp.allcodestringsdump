@@ -1,0 +1,2115 @@
+﻿using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Concurrency;
+using System.Diagnostics;
+using System.Threading;
+namespace System.Linq
+{
+  public static class EnumerableEx
+  {
+    public static IEnumerable<TSource> Synchronize<TSource>(this IEnumerable<TSource> source)
+    {
+      return EnumerableEx.ObserveOn<TSource>(source, (IScheduler) new EventLoopScheduler("Synchronized Enumerable"));
+    }
+    public static IEnumerable<TSource> ObserveOn<TSource>(this IEnumerable<TSource> source, IScheduler scheduler)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (scheduler == null)
+        throw new ArgumentNullException("scheduler");
+      return (IEnumerable<TSource>) new EnumerableEx.AsynchronousEnumerable<TSource>(source, scheduler);
+    }
+    public static IEnumerable<TSource> StartWith<TSource>(this IEnumerable<TSource> source, TSource first)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return Enumerable.Concat<TSource>(EnumerableEx.Return<TSource>(first), source);
+    }
+    public static IEnumerable<TSource> StartWith<TSource>(this IEnumerable<TSource> source, params TSource[] first)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (first == null)
+        throw new ArgumentNullException("first");
+      return Enumerable.Concat<TSource>((IEnumerable<TSource>) first, source);
+    }
+    public static IEnumerable<TSource> Do<TSource>(this IEnumerable<TSource> source, Action<TSource> onNext)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (onNext == null)
+        throw new ArgumentNullException("onNext");
+      return EnumerableEx.DoHelper<TSource>(source, onNext, (Action<Exception>) (_ => {}), (Action) (() => {}));
+    }
+    public static IEnumerable<TSource> Do<TSource>(this IEnumerable<TSource> source, Action<TSource> onNext, Action onCompleted)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (onNext == null)
+        throw new ArgumentNullException("onNext");
+      if (onCompleted == null)
+        throw new ArgumentNullException("onCompleted");
+      return EnumerableEx.DoHelper<TSource>(source, onNext, (Action<Exception>) (_ => {}), onCompleted);
+    }
+    public static IEnumerable<TSource> Do<TSource>(this IEnumerable<TSource> source, Action<TSource> onNext, Action<Exception> onError)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (onNext == null)
+        throw new ArgumentNullException("onNext");
+      if (onError == null)
+        throw new ArgumentNullException("onError");
+      return EnumerableEx.DoHelper<TSource>(source, onNext, onError, (Action) (() => {}));
+    }
+    public static IEnumerable<TSource> Do<TSource>(this IEnumerable<TSource> source, IObserver<TSource> observer)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (observer == null)
+        throw new ArgumentNullException("observer");
+      return EnumerableEx.DoHelper<TSource>(source, new Action<TSource>(observer.OnNext), new Action<Exception>(observer.OnError), new Action(observer.OnCompleted));
+    }
+    public static IEnumerable<TSource> Do<TSource>(this IEnumerable<TSource> source, Action<TSource> onNext, Action<Exception> onError, Action onCompleted)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (onNext == null)
+        throw new ArgumentNullException("onNext");
+      if (onError == null)
+        throw new ArgumentNullException("onError");
+      if (onCompleted == null)
+        throw new ArgumentNullException("onCompleted");
+      return EnumerableEx.DoHelper<TSource>(source, onNext, onError, onCompleted);
+    }
+    private static IEnumerable<TSource> DoHelper<TSource>(this IEnumerable<TSource> source, Action<TSource> onNext, Action<Exception> onError, Action onCompleted)
+    {
+      using (IEnumerator<TSource> enumerator = source.GetEnumerator())
+      {
+        while (true)
+        {
+          TSource current = default (TSource);
+          try
+          {
+            if (enumerator.MoveNext())
+              current = enumerator.Current;
+            else
+              break;
+          }
+          catch (Exception ex)
+          {
+            onError(ex);
+            throw ExceptionExtensions.PrepareForRethrow(ex);
+          }
+          onNext(current);
+          yield return current;
+        }
+        onCompleted();
+      }
+    }
+    public static IEnumerable<TSource> Finally<TSource>(this IEnumerable<TSource> source, Action finallyAction)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (finallyAction == null)
+        throw new ArgumentNullException("finallyAction");
+      return EnumerableEx.FinallyHelper<TSource>(source, finallyAction);
+    }
+    private static IEnumerable<TSource> FinallyHelper<TSource>(this IEnumerable<TSource> source, Action finallyAction)
+    {
+      try
+      {
+        foreach (TSource source1 in source)
+          yield return source1;
+      }
+      finally
+      {
+        finallyAction();
+      }
+    }
+    public static IEnumerable<IList<TSource>> BufferWithCount<TSource>(this IEnumerable<TSource> source, int count, int skip)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (count <= 0)
+        throw new ArgumentOutOfRangeException("count");
+      if (skip <= 0)
+        throw new ArgumentOutOfRangeException("skip");
+      return EnumerableEx.BufferHelper<TSource>(source, count, skip);
+    }
+    private static IEnumerable<IList<TSource>> BufferHelper<TSource>(IEnumerable<TSource> source, int count, int skip)
+    {
+      List<TSource> list = new List<TSource>();
+      int n = 0;
+      foreach (Notification<TSource> notification in EnumerableEx.Materialize<TSource>(source))
+      {
+        if (notification.Kind == NotificationKind.OnNext)
+        {
+          if (n == 0)
+            list.Add(notification.Value);
+          else
+            --n;
+          if (list.Count == count)
+          {
+            List<TSource> result = Enumerable.ToList<TSource>((IEnumerable<TSource>) list);
+            list.RemoveRange(0, Math.Min(skip, list.Count));
+            n = Math.Max(0, skip - count);
+            yield return (IList<TSource>) result;
+          }
+        }
+        else
+        {
+          List<TSource> result = Enumerable.ToList<TSource>((IEnumerable<TSource>) list);
+          if (result.Count > 0)
+            yield return (IList<TSource>) result;
+          if (notification.Kind == NotificationKind.OnError)
+            throw notification.Exception;
+          break;
+        }
+      }
+    }
+    public static IEnumerable<IList<TSource>> BufferWithCount<TSource>(this IEnumerable<TSource> source, int count)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (count <= 0)
+        throw new ArgumentOutOfRangeException("count");
+      return EnumerableEx.BufferWithCount<TSource>(source, count, count);
+    }
+    public static IEnumerable<TSource> Defer<TSource>(Func<IEnumerable<TSource>> enumerableFactory)
+    {
+      if (enumerableFactory == null)
+        throw new ArgumentNullException("enumerableFactory");
+      return (IEnumerable<TSource>) new EnumerableEx.DeferredEnumerable<TSource>(enumerableFactory);
+    }
+    public static IEnumerable<Notification<TSource>> Materialize<TSource>(this IEnumerable<TSource> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.MaterializeHelper<TSource>(source);
+    }
+    private static IEnumerable<Notification<TSource>> MaterializeHelper<TSource>(this IEnumerable<TSource> source)
+    {
+      using (IEnumerator<TSource> enumerator = source.GetEnumerator())
+      {
+        Notification<TSource> result;
+        while (true)
+        {
+          result = (Notification<TSource>) null;
+          bool hasNext = false;
+          try
+          {
+            hasNext = enumerator.MoveNext();
+          }
+          catch (Exception ex)
+          {
+            result = (Notification<TSource>) new Notification<TSource>.OnError(ex);
+          }
+          if (!(result != (Notification<TSource>) null))
+          {
+            if (hasNext)
+            {
+              TSource value = enumerator.Current;
+              yield return (Notification<TSource>) new Notification<TSource>.OnNext(value);
+            }
+            else
+              goto label_8;
+          }
+          else
+            break;
+        }
+        yield return result;
+        yield break;
+label_8:
+        yield return (Notification<TSource>) new Notification<TSource>.OnCompleted();
+      }
+    }
+    public static IEnumerable<TSource> Dematerialize<TSource>(this IEnumerable<Notification<TSource>> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.DematerializeHelper<TSource>(source);
+    }
+    private static IEnumerable<TSource> DematerializeHelper<TSource>(this IEnumerable<Notification<TSource>> source)
+    {
+      foreach (Notification<TSource> notification in source)
+      {
+        Notification<TSource>.OnError errorNotification = notification as Notification<TSource>.OnError;
+        if ((Notification<TSource>) errorNotification != (Notification<TSource>) null)
+          throw (Exception) (object) errorNotification.Value;
+        Notification<TSource>.OnNext nextNotification = notification as Notification<TSource>.OnNext;
+        if ((Notification<TSource>) nextNotification != (Notification<TSource>) null)
+          yield return nextNotification.Value;
+        else
+          break;
+      }
+    }
+    public static IEnumerable<TAccumulate> Scan<TSource, TAccumulate>(this IEnumerable<TSource> source, TAccumulate seed, Func<TAccumulate, TSource, TAccumulate> accumulator)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (accumulator == null)
+        throw new ArgumentNullException("accumulator");
+      return Enumerable.Concat<TAccumulate>(EnumerableEx.Return<TAccumulate>(seed), EnumerableEx.Defer<TAccumulate>((Func<IEnumerable<TAccumulate>>) (() => Enumerable.Select<TSource, TAccumulate>(source, (Func<TSource, TAccumulate>) (x => seed = accumulator(seed, x))))));
+    }
+    public static IEnumerable<TSource> Scan<TSource>(this IEnumerable<TSource> source, Func<TSource, TSource, TSource> accumulator)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (accumulator == null)
+        throw new ArgumentNullException("accumulator");
+      return EnumerableEx.Defer<TSource>((Func<IEnumerable<TSource>>) (() =>
+      {
+        TSource accumulation = default (TSource);
+        bool hasAccumulation = false;
+        return Enumerable.Select<TSource, TSource>(source, (Func<TSource, TSource>) (x =>
+        {
+          if (hasAccumulation)
+          {
+            accumulation = accumulator(accumulation, x);
+          }
+          else
+          {
+            accumulation = x;
+            hasAccumulation = true;
+          }
+          return accumulation;
+        }));
+      }));
+    }
+    public static IEnumerable<TAccumulate> Scan0<TSource, TAccumulate>(this IEnumerable<TSource> source, TAccumulate seed, Func<TAccumulate, TSource, TAccumulate> accumulator)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (accumulator == null)
+        throw new ArgumentNullException("accumulator");
+      return EnumerableEx.Scan0Helper<TSource, TAccumulate>(source, seed, accumulator);
+    }
+    private static IEnumerable<TAccumulate> Scan0Helper<TSource, TAccumulate>(this IEnumerable<TSource> source, TAccumulate seed, Func<TAccumulate, TSource, TAccumulate> accumulator)
+    {
+      TAccumulate currentValue = seed;
+      bool atBegin = true;
+      foreach (TSource source1 in source)
+      {
+        if (atBegin)
+        {
+          yield return currentValue;
+          atBegin = false;
+        }
+        currentValue = accumulator(currentValue, source1);
+        yield return currentValue;
+      }
+      if (atBegin)
+        yield return currentValue;
+    }
+    public static IEnumerable<TSource> DistinctUntilChanged<TSource, TKey>(this IEnumerable<TSource> source, Func<TSource, TKey> keySelector, IEqualityComparer<TKey> comparer)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (keySelector == null)
+        throw new ArgumentNullException("keySelector");
+      if (comparer == null)
+        throw new ArgumentNullException("comparer");
+      return EnumerableEx.DistinctUntilChangedHelper<TSource, TKey>(source, keySelector, comparer);
+    }
+    private static IEnumerable<TSource> DistinctUntilChangedHelper<TSource, TKey>(this IEnumerable<TSource> source, Func<TSource, TKey> keySelector, IEqualityComparer<TKey> comparer)
+    {
+      bool hasValue = false;
+      TKey lastKey = default (TKey);
+      foreach (TSource source1 in source)
+      {
+        TKey key = keySelector(source1);
+        if (!hasValue)
+        {
+          hasValue = true;
+          yield return source1;
+        }
+        else if (!comparer.Equals(lastKey, key))
+          yield return source1;
+        lastKey = key;
+      }
+    }
+    public static IEnumerable<TSource> DistinctUntilChanged<TSource>(this IEnumerable<TSource> source, IEqualityComparer<TSource> comparer)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (comparer == null)
+        throw new ArgumentNullException("comparer");
+      return EnumerableEx.DistinctUntilChanged<TSource, TSource>(source, (Func<TSource, TSource>) (x => x), comparer);
+    }
+    public static IEnumerable<TSource> DistinctUntilChanged<TSource, TKey>(this IEnumerable<TSource> source, Func<TSource, TKey> keySelector)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (keySelector == null)
+        throw new ArgumentNullException("keySelector");
+      return EnumerableEx.DistinctUntilChanged<TSource, TKey>(source, keySelector, (IEqualityComparer<TKey>) EqualityComparer<TKey>.Default);
+    }
+    public static IEnumerable<TSource> DistinctUntilChanged<TSource>(this IEnumerable<TSource> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.DistinctUntilChanged<TSource, TSource>(source, (Func<TSource, TSource>) (x => x), (IEqualityComparer<TSource>) EqualityComparer<TSource>.Default);
+    }
+    private static IEnumerable<IEnumerable<TSource>> WhileCore<TSource>(Func<bool> condition, IEnumerable<TSource> source)
+    {
+      while (condition())
+        yield return source;
+    }
+    public static IEnumerable<TSource> While<TSource>(Func<bool> condition, IEnumerable<TSource> source)
+    {
+      if (condition == null)
+        throw new ArgumentNullException("condition");
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.Concat<TSource>(EnumerableEx.WhileCore<TSource>(condition, source));
+    }
+    public static IEnumerable<TResult> If<TResult>(Func<bool> condition, IEnumerable<TResult> thenSource, IEnumerable<TResult> elseSource)
+    {
+      if (condition == null)
+        throw new ArgumentNullException("condition");
+      if (thenSource == null)
+        throw new ArgumentNullException("thenSource");
+      if (elseSource == null)
+        throw new ArgumentNullException("elseSource");
+      return EnumerableEx.Defer<TResult>((Func<IEnumerable<TResult>>) (() =>
+      {
+        if (!condition())
+          return elseSource;
+        return thenSource;
+      }));
+    }
+    public static IEnumerable<TSource> DoWhile<TSource>(this IEnumerable<TSource> source, Func<bool> condition)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (condition == null)
+        throw new ArgumentNullException("condition");
+      return Enumerable.Concat<TSource>(source, EnumerableEx.While<TSource>(condition, source));
+    }
+    public static IEnumerable<TResult> Case<TValue, TResult>(Func<TValue> selector, IDictionary<TValue, IEnumerable<TResult>> sources, IEnumerable<TResult> defaultSource)
+    {
+      if (selector == null)
+        throw new ArgumentNullException("selector");
+      if (sources == null)
+        throw new ArgumentNullException("sources");
+      if (defaultSource == null)
+        throw new ArgumentNullException("defaultSource");
+      return EnumerableEx.Defer<TResult>((Func<IEnumerable<TResult>>) (() =>
+      {
+        IEnumerable<TResult> enumerable;
+        if (!sources.TryGetValue(selector(), out enumerable))
+          enumerable = defaultSource;
+        return enumerable;
+      }));
+    }
+    public static IEnumerable<TResult> Case<TValue, TResult>(Func<TValue> selector, IDictionary<TValue, IEnumerable<TResult>> sources)
+    {
+      if (selector == null)
+        throw new ArgumentNullException("selector");
+      if (sources == null)
+        throw new ArgumentNullException("sources");
+      return EnumerableEx.Case<TValue, TResult>(selector, sources, Enumerable.Empty<TResult>());
+    }
+    private static IEnumerable<IEnumerable<TResult>> ForCore<TSource, TResult>(IEnumerable<TSource> source, Func<TSource, IEnumerable<TResult>> resultSelector)
+    {
+      return Enumerable.Select<TSource, IEnumerable<TResult>>(source, resultSelector);
+    }
+    public static IEnumerable<TResult> For<TSource, TResult>(IEnumerable<TSource> source, Func<TSource, IEnumerable<TResult>> resultSelector)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (resultSelector == null)
+        throw new ArgumentNullException("resultSelector");
+      return EnumerableEx.Concat<TResult>(EnumerableEx.ForCore<TSource, TResult>(source, resultSelector));
+    }
+    public static IEnumerable<TResult> Let<TValue, TResult>(TValue value, Func<TValue, IEnumerable<TResult>> selector)
+    {
+      if (selector == null)
+        throw new ArgumentNullException("selector");
+      return EnumerableEx.Defer<TResult>((Func<IEnumerable<TResult>>) (() => selector(value)));
+    }
+    public static IEnumerable<TSource> SkipLast<TSource>(this IEnumerable<TSource> source, int count)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (count < 0)
+        throw new ArgumentOutOfRangeException("count");
+      return EnumerableEx.SkipLastHelper<TSource>(source, count);
+    }
+    private static IEnumerable<TSource> SkipLastHelper<TSource>(this IEnumerable<TSource> source, int count)
+    {
+      Queue<TSource> q = new Queue<TSource>();
+      foreach (TSource source1 in source)
+      {
+        q.Enqueue(source1);
+        if (q.Count > count)
+          yield return q.Dequeue();
+      }
+    }
+    public static IEnumerable<TSource> TakeLast<TSource>(this IEnumerable<TSource> source, int count)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (count < 0)
+        throw new ArgumentOutOfRangeException("count");
+      return EnumerableEx.TakeLastHelper<TSource>(source, count);
+    }
+    private static IEnumerable<TSource> TakeLastHelper<TSource>(this IEnumerable<TSource> source, int count)
+    {
+      Queue<TSource> q = new Queue<TSource>();
+      foreach (TSource source1 in source)
+      {
+        q.Enqueue(source1);
+        if (q.Count > count)
+          q.Dequeue();
+      }
+      while (q.Count > 0)
+        yield return q.Dequeue();
+    }
+    public static IEnumerable<TSource> Remotable<TSource>(this IEnumerable<TSource> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return (IEnumerable<TSource>) new EnumerableEx.SerializableEnumerable<TSource>(new EnumerableEx.RemotableEnumerable<TSource>(source));
+    }
+    public static IEnumerable<TOther> SelectMany<TSource, TOther>(this IEnumerable<TSource> source, IEnumerable<TOther> other)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (other == null)
+        throw new ArgumentNullException("other");
+      return Enumerable.SelectMany<TSource, TOther>(source, (Func<TSource, IEnumerable<TOther>>) (_ => other));
+    }
+    public static IEnumerable<TSource> OnErrorResumeNext<TSource>(this IEnumerable<TSource> first, IEnumerable<TSource> second)
+    {
+      if (first == null)
+        throw new ArgumentNullException("first");
+      if (second == null)
+        throw new ArgumentNullException("second");
+      return EnumerableEx.OnErrorResumeNext<TSource>(new IEnumerable<TSource>[2]
+      {
+        first,
+        second
+      });
+    }
+    public static IEnumerable<TSource> OnErrorResumeNext<TSource>(params IEnumerable<TSource>[] sources)
+    {
+      return EnumerableEx.OnErrorResumeNext<TSource>((IEnumerable<IEnumerable<TSource>>) sources);
+    }
+    public static IEnumerable<TSource> OnErrorResumeNext<TSource>(this IEnumerable<IEnumerable<TSource>> sources)
+    {
+      if (sources == null)
+        throw new ArgumentNullException("sources");
+      return EnumerableEx.OnErrorResumeNextHelper<TSource>(sources);
+    }
+    private static IEnumerable<TSource> OnErrorResumeNextHelper<TSource>(IEnumerable<IEnumerable<TSource>> sources)
+    {
+      using (IEnumerator<IEnumerable<TSource>> enumerator1 = sources.GetEnumerator())
+      {
+        while (enumerator1.MoveNext())
+        {
+          using (IEnumerator<TSource> enumerator2 = enumerator1.Current.GetEnumerator())
+          {
+            while (true)
+            {
+              TSource value = default (TSource);
+              try
+              {
+                if (enumerator2.MoveNext())
+                  value = enumerator2.Current;
+                else
+                  break;
+              }
+              catch (Exception ex)
+              {
+                break;
+              }
+              yield return value;
+            }
+          }
+        }
+        // ISSUE: reference to a compiler-generated method
+        this.System\u002EIDisposable\u002EDispose();
+      }
+    }
+    public static IEnumerable<TSource> Concat<TSource>(params IEnumerable<TSource>[] sources)
+    {
+      if (sources == null)
+        throw new ArgumentNullException("sources");
+      return EnumerableEx.ConcatHelper<TSource>((IEnumerable<IEnumerable<TSource>>) sources);
+    }
+    public static IEnumerable<TSource> Concat<TSource>(this IEnumerable<IEnumerable<TSource>> sources)
+    {
+      if (sources == null)
+        throw new ArgumentNullException("sources");
+      return EnumerableEx.ConcatHelper<TSource>(sources);
+    }
+    private static IEnumerable<TSource> ConcatHelper<TSource>(IEnumerable<IEnumerable<TSource>> sources)
+    {
+      foreach (IEnumerable<TSource> enumerable in sources)
+      {
+        foreach (TSource source in enumerable)
+          yield return source;
+      }
+    }
+    public static IEnumerable<TSource> Catch<TSource>(this IEnumerable<TSource> first, IEnumerable<TSource> second)
+    {
+      if (first == null)
+        throw new ArgumentNullException("first");
+      if (second == null)
+        throw new ArgumentNullException("second");
+      return EnumerableEx.CatchHelper<TSource>((IEnumerable<IEnumerable<TSource>>) new IEnumerable<TSource>[2]
+      {
+        first,
+        second
+      });
+    }
+    public static IEnumerable<TSource> Catch<TSource>(params IEnumerable<TSource>[] sources)
+    {
+      if (sources == null)
+        throw new ArgumentNullException("sources");
+      return EnumerableEx.CatchHelper<TSource>((IEnumerable<IEnumerable<TSource>>) sources);
+    }
+    public static IEnumerable<TSource> Catch<TSource>(IEnumerable<IEnumerable<TSource>> sources)
+    {
+      if (sources == null)
+        throw new ArgumentNullException("sources");
+      return EnumerableEx.CatchHelper<TSource>(sources);
+    }
+    private static IEnumerable<TSource> CatchHelper<TSource>(IEnumerable<IEnumerable<TSource>> sources)
+    {
+      using (IEnumerator<IEnumerable<TSource>> enumerator1 = sources.GetEnumerator())
+      {
+label_2:
+        while (enumerator1.MoveNext())
+        {
+          TSource value = default (TSource);
+          using (IEnumerator<TSource> enumerator2 = enumerator1.Current.GetEnumerator())
+          {
+            while (true)
+            {
+              try
+              {
+                if (!enumerator2.MoveNext())
+                {
+                  // ISSUE: reference to a compiler-generated method
+                  this.System\u002EIDisposable\u002EDispose();
+                  yield break;
+                }
+                else
+                  value = enumerator2.Current;
+              }
+              catch (Exception ex)
+              {
+                goto label_2;
+              }
+              yield return value;
+            }
+          }
+        }
+        // ISSUE: reference to a compiler-generated method
+        this.System\u002EIDisposable\u002EDispose();
+      }
+    }
+    public static IEnumerable<TSource> Catch<TSource, TException>(this IEnumerable<TSource> source, Func<TException, IEnumerable<TSource>> handler) where TException : Exception
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (handler == null)
+        throw new ArgumentNullException("handler");
+      return EnumerableEx.CatchHelper<TSource, TException>(source, handler);
+    }
+    private static IEnumerable<TSource> CatchHelper<TSource, TException>(this IEnumerable<TSource> source, Func<TException, IEnumerable<TSource>> handler) where TException : Exception
+    {
+      IEnumerable<Notification<TSource>> reified = EnumerableEx.Materialize<TSource>(source);
+      foreach (Notification<TSource> notification in reified)
+      {
+        Notification<TSource>.OnError errorNotification = notification as Notification<TSource>.OnError;
+        if ((Notification<TSource>) errorNotification != (Notification<TSource>) null)
+        {
+          TException typedException = errorNotification.Exception as TException;
+          if ((object) typedException == null)
+            throw ExceptionExtensions.PrepareForRethrow(errorNotification.Exception);
+          IEnumerable<TSource> newEnumerator = handler(typedException);
+          foreach (TSource source1 in newEnumerator)
+            yield return source1;
+          break;
+        }
+        Notification<TSource>.OnNext nextNotification = notification as Notification<TSource>.OnNext;
+        if ((Notification<TSource>) nextNotification != (Notification<TSource>) null)
+          yield return nextNotification.Value;
+      }
+    }
+    public static IEnumerable<T[]> ForkJoin<T>(IEnumerable<IEnumerable<T>> sources)
+    {
+      if (sources == null)
+        throw new ArgumentNullException("sources");
+      return EnumerableEx.ForkJoinHelper<T>(sources);
+    }
+    public static IEnumerable<T[]> ForkJoin<T>(params IEnumerable<T>[] sources)
+    {
+      if (sources == null)
+        throw new ArgumentNullException("sources");
+      return EnumerableEx.ForkJoinHelper<T>((IEnumerable<IEnumerable<T>>) sources);
+    }
+    private static IEnumerable<T[]> ForkJoinHelper<T>(IEnumerable<IEnumerable<T>> sources)
+    {
+      List<T> results = new List<T>();
+      foreach (IEnumerable<T> enumerable in sources)
+      {
+        bool flag = false;
+        T obj1 = default (T);
+        foreach (T obj2 in enumerable)
+        {
+          flag = true;
+          obj1 = obj2;
+        }
+        if (!flag)
+          yield break;
+        else
+          results.Add(obj1);
+      }
+      yield return results.ToArray();
+    }
+    public static IEnumerable<TSource> Return<TSource>(TSource value)
+    {
+      yield return value;
+    }
+    public static IEnumerable<TSource> Throw<TSource>(Exception exception)
+    {
+      if (exception == null)
+        throw new ArgumentNullException("exception");
+      return EnumerableEx.ThrowHelper<TSource>(exception);
+    }
+    private static IEnumerable<TSource> ThrowHelper<TSource>(Exception exception)
+    {
+      throw exception;
+    }
+    private static IEnumerable<TSource> Never<TSource>()
+    {
+      Thread.Sleep(-1);
+      yield break;
+    }
+    public static IEnumerable<TResult> Generate<TState, TResult>(TState initialState, Func<TState, bool> condition, Func<TState, TResult> resultSelector, Func<TState, TState> iterate)
+    {
+      if (condition == null)
+        throw new ArgumentNullException("condition");
+      if (iterate == null)
+        throw new ArgumentNullException("iterate");
+      if (resultSelector == null)
+        throw new ArgumentNullException("resultSelector");
+      return EnumerableEx.GenerateHelper<TState, TResult>(initialState, condition, resultSelector, iterate);
+    }
+    private static IEnumerable<TResult> GenerateHelper<TState, TResult>(TState initialState, Func<TState, bool> condition, Func<TState, TResult> resultSelector, Func<TState, TState> iterate)
+    {
+      for (TState currentState = initialState; condition(currentState); currentState = iterate(currentState))
+        yield return resultSelector(currentState);
+    }
+    public static IEnumerable<TValue> Generate<TValue>(this Func<Notification<TValue>> function)
+    {
+      if (function == null)
+        throw new ArgumentNullException("function");
+      return EnumerableEx.GenerateHelper<TValue>(function);
+    }
+    private static IEnumerable<TValue> GenerateHelper<TValue>(Func<Notification<TValue>> function)
+    {
+      while (true)
+      {
+        Notification<TValue> n = function();
+        if (n.Kind != NotificationKind.OnCompleted)
+          yield return n.Value;
+        else
+          break;
+      }
+    }
+    public static IEnumerable<TResult> Generate<TState, TResult>(TState initialState, Func<TState, Notification<TResult>> resultSelector, Func<TState, TState> iterate)
+    {
+      if (resultSelector == null)
+        throw new ArgumentNullException("resultSelector");
+      if (iterate == null)
+        throw new ArgumentNullException("iterate");
+      return EnumerableEx.GenerateHelper<TState, TResult>(initialState, resultSelector, iterate);
+    }
+    private static IEnumerable<TResult> GenerateHelper<TState, TResult>(TState initialState, Func<TState, Notification<TResult>> resultSelector, Func<TState, TState> iterate)
+    {
+      TState state = initialState;
+      while (true)
+      {
+        Notification<TResult> n = resultSelector(state);
+        if (n.Kind != NotificationKind.OnCompleted)
+        {
+          yield return n.Value;
+          state = iterate(state);
+        }
+        else
+          break;
+      }
+    }
+    public static IEnumerable<TResult> Generate<TState, TResult>(TState initial, Func<TState, IEnumerable<TResult>> resultSelector, Func<TState, TState> iterate)
+    {
+      if (resultSelector == null)
+        throw new ArgumentNullException("resultSelector");
+      if (iterate == null)
+        throw new ArgumentNullException("iterate");
+      return EnumerableEx.Generate<TState, TResult>(initial, (Func<TState, bool>) (_ => true), resultSelector, iterate);
+    }
+    public static IEnumerable<TResult> Generate<TState, TResult>(TState initial, Func<TState, bool> condition, Func<TState, IEnumerable<TResult>> resultSelector, Func<TState, TState> iterate)
+    {
+      if (condition == null)
+        throw new ArgumentNullException("condition");
+      if (resultSelector == null)
+        throw new ArgumentNullException("resultSelector");
+      if (iterate == null)
+        throw new ArgumentNullException("iterate");
+      return EnumerableEx.Concat<TResult>(EnumerableEx.Generate<TState, IEnumerable<TResult>>(initial, condition, resultSelector, iterate));
+    }
+    public static IEnumerable<TSource> Using<TSource, TResource>(Func<TResource> resourceSelector, Func<TResource, IEnumerable<TSource>> resourceUsage) where TResource : IDisposable
+    {
+      if (resourceSelector == null)
+        throw new ArgumentNullException("resourceSelector");
+      if (resourceUsage == null)
+        throw new ArgumentNullException("resourceUsage");
+      return EnumerableEx.Defer<TSource>((Func<IEnumerable<TSource>>) (() =>
+      {
+        TResource resource = resourceSelector();
+        return EnumerableEx.Finally<TSource>(resourceUsage(resource), new Action(((IDisposable) resource).Dispose));
+      }));
+    }
+    public static IEnumerable<TSource> Repeat<TSource>(TSource value)
+    {
+      while (true)
+        yield return value;
+    }
+    public static IEnumerable<TSource> Repeat<TSource>(TSource value, int repeatCount)
+    {
+      for (int i = 0; i < repeatCount; ++i)
+        yield return value;
+    }
+    public static IEnumerable<TSource> Repeat<TSource>(this IEnumerable<TSource> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.RepeatHelper<TSource>(source);
+    }
+    private static IEnumerable<TSource> RepeatHelper<TSource>(IEnumerable<TSource> source)
+    {
+label_1:
+      using (IEnumerator<TSource> enumerator = source.GetEnumerator())
+      {
+        while (enumerator.MoveNext())
+        {
+          TSource item = enumerator.Current;
+          yield return item;
+        }
+        goto label_1;
+      }
+    }
+    public static IEnumerable<TSource> Repeat<TSource>(this IEnumerable<TSource> source, int repeatCount)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.RepeatHelper<TSource>(source, repeatCount);
+    }
+    private static IEnumerable<TSource> RepeatHelper<TSource>(IEnumerable<TSource> source, int repeatCount)
+    {
+      for (int i = 0; i < repeatCount; ++i)
+      {
+        foreach (TSource source1 in source)
+          yield return source1;
+      }
+    }
+    public static IEnumerable<TValue> Retry<TValue>(this IEnumerable<TValue> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+label_3:
+      while (true)
+      {
+        using (IEnumerator<TValue> enumerator = source.GetEnumerator())
+        {
+          while (true)
+          {
+            try
+            {
+              if (!enumerator.MoveNext())
+                yield break;
+            }
+            catch (Exception ex)
+            {
+              goto label_3;
+            }
+            yield return enumerator.Current;
+          }
+        }
+      }
+    }
+    public static IEnumerable<TValue> Retry<TValue>(this IEnumerable<TValue> source, int retryCount)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+label_10:
+      for (int i = 0; i < retryCount; ++i)
+      {
+        using (IEnumerator<TValue> enumerator = source.GetEnumerator())
+        {
+          while (true)
+          {
+            try
+            {
+              if (!enumerator.MoveNext())
+                yield break;
+            }
+            catch (Exception ex)
+            {
+              goto label_10;
+            }
+            yield return enumerator.Current;
+          }
+        }
+      }
+    }
+    public static TSource Min<TSource>(this IEnumerable<TSource> source, IComparer<TSource> comparer)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (comparer == null)
+        throw new ArgumentNullException("comparer");
+      return EnumerableEx.MinBy<TSource, TSource>(source, (Func<TSource, TSource>) (x => x), comparer);
+    }
+    public static TSource MinBy<TSource, TKey>(this IEnumerable<TSource> source, Func<TSource, TKey> keySelector)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (keySelector == null)
+        throw new ArgumentNullException("keySelector");
+      return EnumerableEx.MinBy<TSource, TKey>(source, keySelector, (IComparer<TKey>) Comparer<TKey>.Default);
+    }
+    public static TSource MinBy<TSource, TKey>(this IEnumerable<TSource> source, Func<TSource, TKey> keySelector, IComparer<TKey> comparer)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (keySelector == null)
+        throw new ArgumentNullException("keySelector");
+      if (comparer == null)
+        throw new ArgumentNullException("comparer");
+      return EnumerableEx.ExtremaBy<TSource, TKey>(source, keySelector, (Func<TKey, TKey, bool>) ((key, minValue) => comparer.Compare(key, minValue) < 0));
+    }
+    public static TSource Max<TSource>(this IEnumerable<TSource> source, IComparer<TSource> comparer)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (comparer == null)
+        throw new ArgumentNullException("comparer");
+      return EnumerableEx.MaxBy<TSource, TSource>(source, (Func<TSource, TSource>) (x => x), comparer);
+    }
+    public static TSource MaxBy<TSource, TKey>(this IEnumerable<TSource> source, Func<TSource, TKey> keySelector)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (keySelector == null)
+        throw new ArgumentNullException("keySelector");
+      return EnumerableEx.MaxBy<TSource, TKey>(source, keySelector, (IComparer<TKey>) Comparer<TKey>.Default);
+    }
+    public static TSource MaxBy<TSource, TKey>(this IEnumerable<TSource> source, Func<TSource, TKey> keySelector, IComparer<TKey> comparer)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (keySelector == null)
+        throw new ArgumentNullException("keySelector");
+      if (comparer == null)
+        throw new ArgumentNullException("comparer");
+      return EnumerableEx.ExtremaBy<TSource, TKey>(source, keySelector, (Func<TKey, TKey, bool>) ((key, minValue) => comparer.Compare(key, minValue) > 0));
+    }
+    private static TSource ExtremaBy<TSource, TKey>(IEnumerable<TSource> source, Func<TSource, TKey> keySelector, Func<TKey, TKey, bool> compare)
+    {
+      using (IEnumerator<TSource> enumerator = source.GetEnumerator())
+      {
+        if (!enumerator.MoveNext())
+          throw new InvalidOperationException("Source sequence doesn't contain any elements.");
+        TSource source1 = enumerator.Current;
+        TKey key1 = keySelector(source1);
+        while (enumerator.MoveNext())
+        {
+          TSource current = enumerator.Current;
+          TKey key2 = keySelector(current);
+          if (compare(key2, key1))
+          {
+            source1 = current;
+            key1 = key2;
+          }
+        }
+        return source1;
+      }
+    }
+    public static void Run<TSource>(this IEnumerable<TSource> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      foreach (TSource source1 in source)
+        ;
+    }
+    public static void Run<TSource>(this IEnumerable<TSource> source, Action<TSource> onNext)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (onNext == null)
+        throw new ArgumentNullException("onNext");
+      EnumerableEx.Run<TSource>(EnumerableEx.Do<TSource>(source, onNext));
+    }
+    public static void Run<TSource>(this IEnumerable<TSource> source, Action<TSource> onNext, Action<Exception> onError)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (onNext == null)
+        throw new ArgumentNullException("onNext");
+      if (onError == null)
+        throw new ArgumentNullException("onError");
+      EnumerableEx.Run<TSource>(EnumerableEx.Do<TSource>(source, onNext, onError));
+    }
+    public static void Run<TSource>(this IEnumerable<TSource> source, Action<TSource> onNext, Action onCompleted)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (onNext == null)
+        throw new ArgumentNullException("onNext");
+      if (onCompleted == null)
+        throw new ArgumentNullException("onCompleted");
+      EnumerableEx.Run<TSource>(EnumerableEx.Do<TSource>(source, onNext, onCompleted));
+    }
+    public static void Run<TSource>(this IEnumerable<TSource> source, Action<TSource> onNext, Action<Exception> onError, Action onCompleted)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (onNext == null)
+        throw new ArgumentNullException("onNext");
+      if (onError == null)
+        throw new ArgumentNullException("onError");
+      if (onCompleted == null)
+        throw new ArgumentNullException("onCompleted");
+      EnumerableEx.Run<TSource>(EnumerableEx.Do<TSource>(source, onNext, onError, onCompleted));
+    }
+    public static void Run<TSource>(this IEnumerable<TSource> source, IObserver<TSource> observer)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (observer == null)
+        throw new ArgumentNullException("observer");
+      EnumerableEx.Run<TSource>(EnumerableEx.Do<TSource>(source, observer));
+    }
+    public static bool IsEmpty<TSource>(this IEnumerable<TSource> source)
+    {
+      return !Enumerable.Any<TSource>(source);
+    }
+    public static IEnumerable<TResult> Let<TSource, TResult>(this IEnumerable<TSource> source, Func<IEnumerable<TSource>, IEnumerable<TResult>> function)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (function == null)
+        throw new ArgumentNullException("function");
+      return function(source);
+    }
+    public static IEnumerable<TSource> MemoizeAll<TSource>(this IEnumerable<TSource> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return (IEnumerable<TSource>) new EnumerableEx.MemoizeAllEnumerable<TSource>(source);
+    }
+    public static IEnumerable<TSource> Memoize<TSource>(this IEnumerable<TSource> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return (IEnumerable<TSource>) new EnumerableEx.MemoizeEnumerable<TSource>(source);
+    }
+    public static IEnumerable<TResult> Publish<TSource, TResult>(this IEnumerable<TSource> source, Func<IEnumerable<TSource>, IEnumerable<TResult>> function)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (function == null)
+        throw new ArgumentNullException("function");
+      return function(EnumerableEx.MemoizeAll<TSource>(source));
+    }
+    public static IEnumerable<TResult> Publish<TSource, TResult>(this IEnumerable<TSource> source, Func<IEnumerable<TSource>, IEnumerable<TResult>> function, TSource initialValue)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (function == null)
+        throw new ArgumentNullException("function");
+      return function(EnumerableEx.StartWith<TSource>(EnumerableEx.MemoizeAll<TSource>(source), initialValue));
+    }
+    public static IEnumerable<TResult> Replay<TSource, TResult>(this IEnumerable<TSource> source, Func<IEnumerable<TSource>, IEnumerable<TResult>> function)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (function == null)
+        throw new ArgumentNullException("function");
+      return function(EnumerableEx.Memoize<TSource>(source));
+    }
+    public static IEnumerable<TResult> Replay<TSource, TResult>(this IEnumerable<TSource> source, Func<IEnumerable<TSource>, IEnumerable<TResult>> function, int bufferSize)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (function == null)
+        throw new ArgumentNullException("function");
+      return function(EnumerableEx.Memoize<TSource>(source, bufferSize));
+    }
+    public static IEnumerable<TResult> Prune<TSource, TResult>(this IEnumerable<TSource> source, Func<IEnumerable<TSource>, IEnumerable<TResult>> function)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (function == null)
+        throw new ArgumentNullException("function");
+      return function(EnumerableEx.Share<TSource>(source));
+    }
+    public static IEnumerable<TSource> Share<TSource>(this IEnumerable<TSource> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return (IEnumerable<TSource>) new SharedEnumerable<TSource>(source);
+    }
+    public static IEnumerable<TSource> Memoize<TSource>(this IEnumerable<TSource> source, int bufferSize)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return (IEnumerable<TSource>) new EnumerableEx.MemoizeEnumerable<TSource>(source, bufferSize);
+    }
+    public static IEnumerable<TAccumulate> AggregateEnumerable<TSource, TAccumulate>(this IEnumerable<TSource> source, TAccumulate seed, Func<TAccumulate, TSource, TAccumulate> accumulator)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (accumulator == null)
+        throw new ArgumentNullException("accumulator");
+      return EnumerableEx.Final<TAccumulate>(EnumerableEx.Scan0<TSource, TAccumulate>(source, seed, accumulator));
+    }
+    public static IEnumerable<TSource> AggregateEnumerable<TSource>(this IEnumerable<TSource> source, Func<TSource, TSource, TSource> accumulator)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (accumulator == null)
+        throw new ArgumentNullException("accumulator");
+      return EnumerableEx.Final<TSource>(EnumerableEx.Scan<TSource>(source, accumulator));
+    }
+    public static IEnumerable<bool> IsEmptyEnumerable<TSource>(this IEnumerable<TSource> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.IsEmptyEnumerableHelper<TSource>(source);
+    }
+    private static IEnumerable<bool> IsEmptyEnumerableHelper<TSource>(IEnumerable<TSource> source)
+    {
+      using (IEnumerator<TSource> enumerator = source.GetEnumerator())
+      {
+        if (enumerator.MoveNext())
+        {
+          TSource current = enumerator.Current;
+          yield return false;
+          yield break;
+        }
+      }
+      yield return true;
+    }
+    public static IEnumerable<bool> AnyEnumerable<TSource>(this IEnumerable<TSource> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return Enumerable.Select<bool, bool>(EnumerableEx.IsEmptyEnumerable<TSource>(source), (Func<bool, bool>) (b => !b));
+    }
+    public static IEnumerable<bool> AnyEnumerable<TSource>(this IEnumerable<TSource> source, Func<TSource, bool> predicate)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (predicate == null)
+        throw new ArgumentNullException("predicate");
+      return EnumerableEx.AnyEnumerable<TSource>(Enumerable.Where<TSource>(source, predicate));
+    }
+    public static IEnumerable<bool> AllEnumerable<TSource>(this IEnumerable<TSource> source, Func<TSource, bool> predicate)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (predicate == null)
+        throw new ArgumentNullException("predicate");
+      return EnumerableEx.IsEmptyEnumerable<TSource>(Enumerable.Where<TSource>(source, (Func<TSource, bool>) (v => !predicate(v))));
+    }
+    public static IEnumerable<bool> ContainsEnumerable<TSource>(this IEnumerable<TSource> source, TSource value, IEqualityComparer<TSource> comparer)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (comparer == null)
+        throw new ArgumentNullException("comparer");
+      return EnumerableEx.AnyEnumerable<TSource>(Enumerable.Where<TSource>(source, (Func<TSource, bool>) (v => comparer.Equals(v, value))));
+    }
+    public static IEnumerable<bool> ContainsEnumerable<TSource>(this IEnumerable<TSource> source, TSource value)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.ContainsEnumerable<TSource>(source, value, (IEqualityComparer<TSource>) EqualityComparer<TSource>.Default);
+    }
+    public static IEnumerable<int> CountEnumerable<TSource>(this IEnumerable<TSource> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.AggregateEnumerable<TSource, int>(source, 0, (Func<int, TSource, int>) ((count, _) => {checked {count + 1;}}));
+    }
+    public static IEnumerable<long> LongCountEnumerable<TSource>(this IEnumerable<TSource> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.Final<long>(EnumerableEx.AggregateEnumerable<TSource, long>(source, 0L, (Func<long, TSource, long>) ((count, _) => {checked {count + 1L;}})));
+    }
+    public static IEnumerable<double> SumEnumerable(this IEnumerable<double> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.AggregateEnumerable<double, double>(source, 0.0, (Func<double, double, double>) ((prev, curr) => prev + curr));
+    }
+    public static IEnumerable<float> SumEnumerable(this IEnumerable<float> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.AggregateEnumerable<float, float>(source, 0.0f, (Func<float, float, float>) ((prev, curr) => prev + curr));
+    }
+    public static IEnumerable<Decimal> SumEnumerable(this IEnumerable<Decimal> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.AggregateEnumerable<Decimal, Decimal>(source, new Decimal(0), (Func<Decimal, Decimal, Decimal>) ((prev, curr) => prev + curr));
+    }
+    public static IEnumerable<int> SumEnumerable(this IEnumerable<int> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.AggregateEnumerable<int, int>(source, 0, (Func<int, int, int>) ((prev, curr) => {checked {prev + curr;}}));
+    }
+    public static IEnumerable<long> SumEnumerable(this IEnumerable<long> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.AggregateEnumerable<long, long>(source, 0L, (Func<long, long, long>) ((prev, curr) => {checked {prev + curr;}}));
+    }
+    public static IEnumerable<double?> SumEnumerable(this IEnumerable<double?> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return Enumerable.Select<double, double?>(EnumerableEx.AggregateEnumerable<double?, double>(source, 0.0, (Func<double, double?, double>) ((prev, curr) => prev + curr.GetValueOrDefault())), (Func<double, double?>) (x => new double?(x)));
+    }
+    public static IEnumerable<float?> SumEnumerable(this IEnumerable<float?> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return Enumerable.Select<float, float?>(EnumerableEx.AggregateEnumerable<float?, float>(source, 0.0f, (Func<float, float?, float>) ((prev, curr) => prev + curr.GetValueOrDefault())), (Func<float, float?>) (x => new float?(x)));
+    }
+    public static IEnumerable<Decimal?> SumEnumerable(this IEnumerable<Decimal?> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return Enumerable.Select<Decimal, Decimal?>(EnumerableEx.AggregateEnumerable<Decimal?, Decimal>(source, new Decimal(0), (Func<Decimal, Decimal?, Decimal>) ((prev, curr) => prev + curr.GetValueOrDefault())), (Func<Decimal, Decimal?>) (x => new Decimal?(x)));
+    }
+    public static IEnumerable<int?> SumEnumerable(this IEnumerable<int?> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return Enumerable.Select<int, int?>(EnumerableEx.AggregateEnumerable<int?, int>(source, 0, (Func<int, int?, int>) ((prev, curr) => {checked {prev + curr.GetValueOrDefault();}})), (Func<int, int?>) (x => new int?(x)));
+    }
+    public static IEnumerable<long?> SumEnumerable(this IEnumerable<long?> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return Enumerable.Select<long, long?>(EnumerableEx.AggregateEnumerable<long?, long>(source, 0L, (Func<long, long?, long>) ((prev, curr) => {checked {prev + curr.GetValueOrDefault();}})), (Func<long, long?>) (x => new long?(x)));
+    }
+    public static IEnumerable<IList<TSource>> MinByEnumerable<TSource, TKey>(this IEnumerable<TSource> source, Func<TSource, TKey> keySelector)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (keySelector == null)
+        throw new ArgumentNullException("keySelector");
+      return EnumerableEx.MinByEnumerable<TSource, TKey>(source, keySelector, (IComparer<TKey>) Comparer<TKey>.Default);
+    }
+    public static IEnumerable<IList<TSource>> MinByEnumerable<TSource, TKey>(this IEnumerable<TSource> source, Func<TSource, TKey> keySelector, IComparer<TKey> comparer)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (keySelector == null)
+        throw new ArgumentNullException("keySelector");
+      if (comparer == null)
+        throw new ArgumentNullException("comparer");
+      return EnumerableEx.ExtremaByEnumerable<TSource, TKey>(source, keySelector, (IComparer<TKey>) new AnonymousComparer<TKey>((Func<TKey, TKey, int>) ((x, y) => comparer.Compare(x, y) * -1)));
+    }
+    public static IEnumerable<TSource> MinEnumerable<TSource>(this IEnumerable<TSource> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return Enumerable.Select<IList<TSource>, TSource>(EnumerableEx.MinByEnumerable<TSource, TSource>(source, (Func<TSource, TSource>) (x => x)), (Func<IList<TSource>, TSource>) (x => Enumerable.First<TSource>((IEnumerable<TSource>) x)));
+    }
+    public static IEnumerable<TSource> MinEnumerable<TSource>(this IEnumerable<TSource> source, IComparer<TSource> comparer)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (comparer == null)
+        throw new ArgumentNullException("comparer");
+      return Enumerable.Select<IList<TSource>, TSource>(EnumerableEx.MinByEnumerable<TSource, TSource>(source, (Func<TSource, TSource>) (x => x), comparer), (Func<IList<TSource>, TSource>) (x => Enumerable.First<TSource>((IEnumerable<TSource>) x)));
+    }
+    public static IEnumerable<double> MinEnumerable(this IEnumerable<double> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.Final<double>(EnumerableEx.Scan<double, double>(source, double.MaxValue, new Func<double, double, double>(Math.Min)));
+    }
+    public static IEnumerable<float> MinEnumerable(this IEnumerable<float> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.Final<float>(EnumerableEx.Scan<float, float>(source, float.MaxValue, new Func<float, float, float>(Math.Min)));
+    }
+    public static IEnumerable<Decimal> MinEnumerable(this IEnumerable<Decimal> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.Final<Decimal>(EnumerableEx.Scan<Decimal, Decimal>(source, new Decimal(-1, -1, -1, false, (byte) 0), new Func<Decimal, Decimal, Decimal>(Math.Min)));
+    }
+    public static IEnumerable<int> MinEnumerable(this IEnumerable<int> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.Final<int>(EnumerableEx.Scan<int, int>(source, int.MaxValue, new Func<int, int, int>(Math.Min)));
+    }
+    public static IEnumerable<long> MinEnumerable(this IEnumerable<long> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.Final<long>(EnumerableEx.Scan<long, long>(source, long.MaxValue, new Func<long, long, long>(Math.Min)));
+    }
+    public static IEnumerable<double?> MinEnumerable(this IEnumerable<double?> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.AggregateEnumerable<double?, double?>(source, new double?(), new Func<double?, double?, double?>(EnumerableEx.NullableMinEnumerable<double>));
+    }
+    public static IEnumerable<float?> MinEnumerable(this IEnumerable<float?> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.AggregateEnumerable<float?, float?>(source, new float?(), new Func<float?, float?, float?>(EnumerableEx.NullableMinEnumerable<float>));
+    }
+    public static IEnumerable<Decimal?> MinEnumerable(this IEnumerable<Decimal?> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.AggregateEnumerable<Decimal?, Decimal?>(source, new Decimal?(), new Func<Decimal?, Decimal?, Decimal?>(EnumerableEx.NullableMinEnumerable<Decimal>));
+    }
+    public static IEnumerable<int?> MinEnumerable(this IEnumerable<int?> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.AggregateEnumerable<int?, int?>(source, new int?(), new Func<int?, int?, int?>(EnumerableEx.NullableMinEnumerable<int>));
+    }
+    public static IEnumerable<long?> MinEnumerable(this IEnumerable<long?> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.AggregateEnumerable<long?, long?>(source, new long?(), new Func<long?, long?, long?>(EnumerableEx.NullableMinEnumerable<long>));
+    }
+    public static IEnumerable<IList<TSource>> MaxByEnumerable<TSource, TKey>(this IEnumerable<TSource> source, Func<TSource, TKey> keySelector)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (keySelector == null)
+        throw new ArgumentNullException("keySelector");
+      return EnumerableEx.MaxByEnumerable<TSource, TKey>(source, keySelector, (IComparer<TKey>) Comparer<TKey>.Default);
+    }
+    public static IEnumerable<IList<TSource>> MaxByEnumerable<TSource, TKey>(this IEnumerable<TSource> source, Func<TSource, TKey> keySelector, IComparer<TKey> comparer)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (keySelector == null)
+        throw new ArgumentNullException("keySelector");
+      if (comparer == null)
+        throw new ArgumentNullException("comparer");
+      return EnumerableEx.ExtremaByEnumerable<TSource, TKey>(source, keySelector, comparer);
+    }
+    public static IEnumerable<TSource> MaxEnumerable<TSource>(this IEnumerable<TSource> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return Enumerable.Select<IList<TSource>, TSource>(EnumerableEx.MaxByEnumerable<TSource, TSource>(source, (Func<TSource, TSource>) (x => x)), (Func<IList<TSource>, TSource>) (x => Enumerable.First<TSource>((IEnumerable<TSource>) x)));
+    }
+    public static IEnumerable<TSource> MaxEnumerable<TSource>(this IEnumerable<TSource> source, IComparer<TSource> comparer)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (comparer == null)
+        throw new ArgumentNullException("comparer");
+      return Enumerable.Select<IList<TSource>, TSource>(EnumerableEx.MaxByEnumerable<TSource, TSource>(source, (Func<TSource, TSource>) (x => x), comparer), (Func<IList<TSource>, TSource>) (x => Enumerable.First<TSource>((IEnumerable<TSource>) x)));
+    }
+    public static IEnumerable<double> MaxEnumerable(this IEnumerable<double> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.Final<double>(EnumerableEx.Scan<double, double>(source, double.MinValue, new Func<double, double, double>(Math.Max)));
+    }
+    public static IEnumerable<float> MaxEnumerable(this IEnumerable<float> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.Final<float>(EnumerableEx.Scan<float, float>(source, float.MinValue, new Func<float, float, float>(Math.Max)));
+    }
+    public static IEnumerable<Decimal> MaxEnumerable(this IEnumerable<Decimal> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.Final<Decimal>(EnumerableEx.Scan<Decimal, Decimal>(source, new Decimal(-1, -1, -1, true, (byte) 0), new Func<Decimal, Decimal, Decimal>(Math.Max)));
+    }
+    public static IEnumerable<int> MaxEnumerable(this IEnumerable<int> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.Final<int>(EnumerableEx.Scan<int, int>(source, int.MinValue, new Func<int, int, int>(Math.Max)));
+    }
+    public static IEnumerable<long> MaxEnumerable(this IEnumerable<long> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.Final<long>(EnumerableEx.Scan<long, long>(source, long.MinValue, new Func<long, long, long>(Math.Max)));
+    }
+    public static IEnumerable<double?> MaxEnumerable(this IEnumerable<double?> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.AggregateEnumerable<double?, double?>(source, new double?(), new Func<double?, double?, double?>(EnumerableEx.NullableMaxEnumerable<double>));
+    }
+    public static IEnumerable<float?> MaxEnumerable(this IEnumerable<float?> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.AggregateEnumerable<float?, float?>(source, new float?(), new Func<float?, float?, float?>(EnumerableEx.NullableMaxEnumerable<float>));
+    }
+    public static IEnumerable<Decimal?> MaxEnumerable(this IEnumerable<Decimal?> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.AggregateEnumerable<Decimal?, Decimal?>(source, new Decimal?(), new Func<Decimal?, Decimal?, Decimal?>(EnumerableEx.NullableMaxEnumerable<Decimal>));
+    }
+    public static IEnumerable<int?> MaxEnumerable(this IEnumerable<int?> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.AggregateEnumerable<int?, int?>(source, new int?(), new Func<int?, int?, int?>(EnumerableEx.NullableMaxEnumerable<int>));
+    }
+    public static IEnumerable<long?> MaxEnumerable(this IEnumerable<long?> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.AggregateEnumerable<long?, long?>(source, new long?(), new Func<long?, long?, long?>(EnumerableEx.NullableMaxEnumerable<long>));
+    }
+    private static IEnumerable<IList<TSource>> ExtremaByEnumerable<TSource, TKey>(IEnumerable<TSource> source, Func<TSource, TKey> keySelector, IComparer<TKey> comparer)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      if (keySelector == null)
+        throw new ArgumentNullException("keySelector");
+      if (comparer == null)
+        throw new ArgumentNullException("comparer");
+      return EnumerableEx.ExtremaByEnumerableHelper<TSource, TKey>(source, keySelector, comparer);
+    }
+    private static IEnumerable<IList<TSource>> ExtremaByEnumerableHelper<TSource, TKey>(IEnumerable<TSource> source, Func<TSource, TKey> keySelector, IComparer<TKey> comparer)
+    {
+      bool hasValue = false;
+      TKey lastKey = default (TKey);
+      List<TSource> list = new List<TSource>();
+      foreach (TSource source1 in source)
+      {
+        TKey x = keySelector(source1);
+        int num = 0;
+        if (!hasValue)
+        {
+          hasValue = true;
+          lastKey = x;
+        }
+        else
+          num = comparer.Compare(x, lastKey);
+        if (num > 0)
+        {
+          lastKey = x;
+          list.Clear();
+        }
+        if (num >= 0)
+          list.Add(source1);
+      }
+      yield return (IList<TSource>) list;
+    }
+    public static IEnumerable<double> AverageEnumerable(this IEnumerable<double> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return Enumerable.Select(EnumerableEx.Final(EnumerableEx.Scan(source, new
+      {
+        sum = 0.0,
+        count = 0L
+      }, (prev, cur) => new
+      {
+        sum = prev.sum + cur,
+        count = {checked {prev.count + 1L;}}
+      })), s => s.sum / (double) s.count);
+    }
+    public static IEnumerable<float> AverageEnumerable(this IEnumerable<float> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return Enumerable.Select(EnumerableEx.Final(EnumerableEx.Scan(source, new
+      {
+        sum = 0.0f,
+        count = 0L
+      }, (prev, cur) => new
+      {
+        sum = prev.sum + cur,
+        count = {checked {prev.count + 1L;}}
+      })), s => s.sum / (float) s.count);
+    }
+    public static IEnumerable<Decimal> AverageEnumerable(this IEnumerable<Decimal> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return Enumerable.Select(EnumerableEx.Final(EnumerableEx.Scan(source, new
+      {
+        sum = new Decimal(0),
+        count = 0L
+      }, (prev, cur) => new
+      {
+        sum = prev.sum + cur,
+        count = {checked {prev.count + 1L;}}
+      })), s => s.sum / (Decimal) s.count);
+    }
+    public static IEnumerable<double> AverageEnumerable(this IEnumerable<int> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return Enumerable.Select(EnumerableEx.Final(EnumerableEx.Scan(source, new
+      {
+        sum = 0L,
+        count = 0L
+      }, (prev, cur) => new
+      {
+        sum = {checked {prev.sum + (long) cur;}},
+        count = {checked {prev.count + 1L;}}
+      })), s => (double) s.sum / (double) s.count);
+    }
+    public static IEnumerable<double> AverageEnumerable(this IEnumerable<long> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return Enumerable.Select(EnumerableEx.Final(EnumerableEx.Scan(source, new
+      {
+        sum = 0L,
+        count = 0L
+      }, (prev, cur) => new
+      {
+        sum = {checked {prev.sum + cur;}},
+        count = {checked {prev.count + 1L;}}
+      })), s => (double) s.sum / (double) s.count);
+    }
+    public static IEnumerable<double?> AverageEnumerable(this IEnumerable<double?> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return Enumerable.Select(EnumerableEx.AggregateEnumerable(source, new
+      {
+        sum = new double?(0.0),
+        count = 0L
+      }, (prev, cur) =>
+      {
+        if (!cur.HasValue)
+          return prev;
+        double? sum = prev.sum;
+        double valueOrDefault = cur.GetValueOrDefault();
+        return new
+        {
+          sum = sum.HasValue ? new double?(sum.GetValueOrDefault() + valueOrDefault) : new double?(),
+          count = checked (prev.count + 1L)
+        };
+      }), s =>
+      {
+        if (s.count == 0L)
+          return new double?();
+        double? sum = s.sum;
+        double num = (double) s.count;
+        if (!sum.HasValue)
+          return new double?();
+        return new double?(sum.GetValueOrDefault() / num);
+      });
+    }
+    public static IEnumerable<float?> AverageEnumerable(this IEnumerable<float?> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return Enumerable.Select(EnumerableEx.AggregateEnumerable(source, new
+      {
+        sum = new float?(0.0f),
+        count = 0L
+      }, (prev, cur) =>
+      {
+        if (!cur.HasValue)
+          return prev;
+        float? sum = prev.sum;
+        float valueOrDefault = cur.GetValueOrDefault();
+        return new
+        {
+          sum = sum.HasValue ? new float?(sum.GetValueOrDefault() + valueOrDefault) : new float?(),
+          count = checked (prev.count + 1L)
+        };
+      }), s =>
+      {
+        if (s.count == 0L)
+          return new float?();
+        float? sum = s.sum;
+        float num = (float) s.count;
+        if (!sum.HasValue)
+          return new float?();
+        return new float?(sum.GetValueOrDefault() / num);
+      });
+    }
+    public static IEnumerable<Decimal?> AverageEnumerable(this IEnumerable<Decimal?> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return Enumerable.Select(EnumerableEx.AggregateEnumerable(source, new
+      {
+        sum = new Decimal?(new Decimal(0)),
+        count = 0L
+      }, (prev, cur) =>
+      {
+        if (!cur.HasValue)
+          return prev;
+        Decimal? sum = prev.sum;
+        Decimal valueOrDefault = cur.GetValueOrDefault();
+        return new
+        {
+          sum = sum.HasValue ? new Decimal?(sum.GetValueOrDefault() + valueOrDefault) : new Decimal?(),
+          count = checked (prev.count + 1L)
+        };
+      }), s =>
+      {
+        if (s.count == 0L)
+          return new Decimal?();
+        Decimal? sum = s.sum;
+        Decimal num = (Decimal) s.count;
+        if (!sum.HasValue)
+          return new Decimal?();
+        return new Decimal?(sum.GetValueOrDefault() / num);
+      });
+    }
+    public static IEnumerable<double?> AverageEnumerable(this IEnumerable<int?> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return Enumerable.Select(EnumerableEx.AggregateEnumerable(source, new
+      {
+        sum = new long?(0L),
+        count = 0L
+      }, (prev, cur) =>
+      {
+        if (!cur.HasValue)
+          return prev;
+        long? sum = prev.sum;
+        long num = (long) cur.GetValueOrDefault();
+        return new
+        {
+          sum = sum.HasValue ? new long?(checked (sum.GetValueOrDefault() + num)) : new long?(),
+          count = checked (prev.count + 1L)
+        };
+      }), s =>
+      {
+        if (s.count == 0L)
+          return new double?();
+        long? sum = s.sum;
+        double? nullable = sum.HasValue ? new double?((double) sum.GetValueOrDefault()) : new double?();
+        double num = (double) s.count;
+        if (!nullable.HasValue)
+          return new double?();
+        return new double?(nullable.GetValueOrDefault() / num);
+      });
+    }
+    public static IEnumerable<double?> AverageEnumerable(this IEnumerable<long?> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return Enumerable.Select(EnumerableEx.AggregateEnumerable(source, new
+      {
+        sum = new long?(0L),
+        count = 0L
+      }, (prev, cur) =>
+      {
+        if (!cur.HasValue)
+          return prev;
+        long? sum = prev.sum;
+        long valueOrDefault = cur.GetValueOrDefault();
+        return new
+        {
+          sum = sum.HasValue ? new long?(checked (sum.GetValueOrDefault() + valueOrDefault)) : new long?(),
+          count = checked (prev.count + 1L)
+        };
+      }), s =>
+      {
+        if (s.count == 0L)
+          return new double?();
+        long? sum = s.sum;
+        double? nullable = sum.HasValue ? new double?((double) sum.GetValueOrDefault()) : new double?();
+        double num = (double) s.count;
+        if (!nullable.HasValue)
+          return new double?();
+        return new double?(nullable.GetValueOrDefault() / num);
+      });
+    }
+    private static IEnumerable<TSource> Final<TSource>(this IEnumerable<TSource> source)
+    {
+      if (source == null)
+        throw new ArgumentNullException("source");
+      return EnumerableEx.FinalHelper<TSource>(source);
+    }
+    private static IEnumerable<TSource> FinalHelper<TSource>(this IEnumerable<TSource> source)
+    {
+      TSource value = default (TSource);
+      bool hasValue = false;
+      foreach (TSource source1 in source)
+      {
+        hasValue = true;
+        value = source1;
+      }
+      if (!hasValue)
+        throw new InvalidOperationException("Sequence contains no elements.");
+      yield return value;
+    }
+    private static T? NullableMinEnumerable<T>(T? x, T? y) where T : struct, IComparable<T>
+    {
+      if (!x.HasValue || y.HasValue && x.Value.CompareTo(y.Value) > 0)
+        return y;
+      return x;
+    }
+    private static T? NullableMaxEnumerable<T>(T? x, T? y) where T : struct, IComparable<T>
+    {
+      if (!x.HasValue || y.HasValue && x.Value.CompareTo(y.Value) < 0)
+        return y;
+      return x;
+    }
+    private class AsynchronousEnumerable<T> : IEnumerable<T>, IEnumerable
+    {
+      private readonly IEnumerable<T> m_source;
+      private readonly IScheduler m_scheduler;
+      public AsynchronousEnumerable(IEnumerable<T> source, IScheduler scheduler)
+      {
+        this.m_source = source;
+        this.m_scheduler = scheduler;
+      }
+      public IEnumerator<T> GetEnumerator()
+      {
+        IEnumerator<T> enumerator = (IEnumerator<T>) null;
+        Semaphore waiter = new Semaphore(0, 1);
+        try
+        {
+          this.m_scheduler.Schedule((Action) (() =>
+          {
+            enumerator = this.m_source.GetEnumerator();
+            waiter.Release();
+          }));
+          waiter.WaitOne();
+        }
+        finally
+        {
+          if (waiter != null)
+            waiter.Dispose();
+        }
+        return (IEnumerator<T>) new EnumerableEx.AsynchronousEnumerable<T>.AsynchronousEnumerator(enumerator, this.m_scheduler);
+      }
+      IEnumerator IEnumerable.GetEnumerator()
+      {
+        return (IEnumerator) this.GetEnumerator();
+      }
+      private sealed class AsynchronousEnumerator : IEnumerator<T>, IDisposable, IEnumerator
+      {
+        private readonly IEnumerator<T> m_source;
+        private readonly IScheduler m_scheduler;
+        public T Current
+        {
+          get
+          {
+            T result = default (T);
+            Semaphore waiter = new Semaphore(0, 1);
+            this.m_scheduler.Schedule((Action) (() =>
+            {
+              result = this.m_source.Current;
+              waiter.Release();
+            }));
+            waiter.WaitOne();
+            return result;
+          }
+        }
+        object IEnumerator.Current
+        {
+          get
+          {
+            return (object) this.Current;
+          }
+        }
+        public AsynchronousEnumerator(IEnumerator<T> source, IScheduler scheduler)
+        {
+          this.m_source = source;
+          this.m_scheduler = scheduler;
+        }
+        public void Dispose()
+        {
+          this.m_scheduler.Schedule((Action) (() => this.m_source.Dispose()));
+        }
+        public bool MoveNext()
+        {
+          bool result = false;
+          Exception exception = (Exception) null;
+          Semaphore waiter = new Semaphore(0, 1);
+          this.m_scheduler.Schedule((Action) (() =>
+          {
+            try
+            {
+              result = this.m_source.MoveNext();
+            }
+            catch (Exception ex)
+            {
+            }
+            waiter.Release();
+          }));
+          waiter.WaitOne();
+          if (exception != null)
+            throw ExceptionExtensions.PrepareForRethrow(exception);
+          return result;
+        }
+        public void Reset()
+        {
+          throw new NotSupportedException();
+        }
+      }
+    }
+    private class DeferredEnumerable<T> : IEnumerable<T>, IEnumerable
+    {
+      private Func<IEnumerable<T>> m_deferredEnumerable;
+      public DeferredEnumerable(Func<IEnumerable<T>> deferredEnumerable)
+      {
+        this.m_deferredEnumerable = deferredEnumerable;
+      }
+      public IEnumerator<T> GetEnumerator()
+      {
+        return this.m_deferredEnumerable().GetEnumerator();
+      }
+      IEnumerator IEnumerable.GetEnumerator()
+      {
+        return (IEnumerator) this.GetEnumerator();
+      }
+    }
+    [Serializable]
+    private sealed class SerializableEnumerable<T> : IEnumerable<T>, IEnumerable
+    {
+      private EnumerableEx.RemotableEnumerable<T> remotableEnumerable;
+      public SerializableEnumerable(EnumerableEx.RemotableEnumerable<T> remotableEnumerable)
+      {
+        this.remotableEnumerable = remotableEnumerable;
+      }
+      public IEnumerator<T> GetEnumerator()
+      {
+        return this.remotableEnumerable.GetEnumerator();
+      }
+      IEnumerator IEnumerable.GetEnumerator()
+      {
+        return (IEnumerator) this.GetEnumerator();
+      }
+    }
+    private sealed class RemotableEnumerator<T> : MarshalByRefObject, IEnumerator<T>, IDisposable, IEnumerator
+    {
+      private IEnumerator<T> underlyingEnumerator;
+      public T Current
+      {
+        get
+        {
+          return this.underlyingEnumerator.Current;
+        }
+      }
+      object IEnumerator.Current
+      {
+        get
+        {
+          return (object) this.Current;
+        }
+      }
+      public RemotableEnumerator(IEnumerator<T> underlyingEnumerator)
+      {
+        this.underlyingEnumerator = underlyingEnumerator;
+      }
+      public void Dispose()
+      {
+        this.underlyingEnumerator.Dispose();
+      }
+      public bool MoveNext()
+      {
+        return this.underlyingEnumerator.MoveNext();
+      }
+      public void Reset()
+      {
+        this.underlyingEnumerator.Reset();
+      }
+    }
+    private sealed class RemotableEnumerable<T> : MarshalByRefObject, IEnumerable<T>, IEnumerable
+    {
+      private IEnumerable<T> underlyingEnumerable;
+      public RemotableEnumerable(IEnumerable<T> underlyingEnumerable)
+      {
+        this.underlyingEnumerable = underlyingEnumerable;
+      }
+      public IEnumerator<T> GetEnumerator()
+      {
+        return (IEnumerator<T>) new EnumerableEx.RemotableEnumerator<T>(this.underlyingEnumerable.GetEnumerator());
+      }
+      IEnumerator IEnumerable.GetEnumerator()
+      {
+        return (IEnumerator) this.GetEnumerator();
+      }
+    }
+    private class MemoizeAllEnumerable<T> : IEnumerable<T>, IEnumerable
+    {
+      private object m_gate = new object();
+      private EnumerableEx.MemoizeAllEnumerable<T>.LinkedList m_list;
+      private IEnumerable<T> m_source;
+      public MemoizeAllEnumerable(IEnumerable<T> source)
+      {
+        this.m_source = source;
+      }
+      public IEnumerator<T> GetEnumerator()
+      {
+        return EnumerableEx.MemoizeAllEnumerable<T>.WalkList((Func<EnumerableEx.MemoizeAllEnumerable<T>.LinkedList>) (() =>
+        {
+          if (this.m_source != null)
+          {
+            lock (this.m_gate)
+            {
+              if (this.m_source != null)
+              {
+                this.m_list = EnumerableEx.MemoizeAllEnumerable<T>.LinkedList.Create(EnumerableEx.Materialize<T>(this.m_source).GetEnumerator(), this.m_gate);
+                this.m_source = (IEnumerable<T>) null;
+              }
+            }
+          }
+          return this.m_list;
+        }));
+      }
+      private static IEnumerator<T> WalkList(Func<EnumerableEx.MemoizeAllEnumerable<T>.LinkedList> listFactory)
+      {
+        EnumerableEx.MemoizeAllEnumerable<T>.LinkedList current = listFactory();
+        listFactory = (Func<EnumerableEx.MemoizeAllEnumerable<T>.LinkedList>) null;
+        for (; current != null && current.Current.Kind != NotificationKind.OnCompleted; current = current.Next)
+          yield return current.Current.Value;
+      }
+      IEnumerator IEnumerable.GetEnumerator()
+      {
+        return (IEnumerator) this.GetEnumerator();
+      }
+      private class LinkedList
+      {
+        private IEnumerator<Notification<T>> m_enumerator;
+        private EnumerableEx.MemoizeAllEnumerable<T>.LinkedList m_next;
+        private object m_gate;
+        public EnumerableEx.MemoizeAllEnumerable<T>.LinkedList Next
+        {
+          get
+          {
+            if (this.m_enumerator != null)
+            {
+              lock (this.m_gate)
+              {
+                if (this.m_enumerator != null)
+                {
+                  this.m_next = EnumerableEx.MemoizeAllEnumerable<T>.LinkedList.Create(this.m_enumerator, this.m_gate);
+                  this.m_enumerator = (IEnumerator<Notification<T>>) null;
+                }
+              }
+            }
+            return this.m_next;
+          }
+        }
+        public Notification<T> Current { get; private set; }
+        private LinkedList(IEnumerator<Notification<T>> enumerator, Notification<T> current, object gate)
+        {
+          this.Current = current;
+          this.m_enumerator = enumerator;
+          this.m_gate = gate;
+        }
+        public static EnumerableEx.MemoizeAllEnumerable<T>.LinkedList Create(IEnumerator<Notification<T>> enumerator, object gate)
+        {
+          lock (gate)
+          {
+            if (enumerator.MoveNext())
+              return new EnumerableEx.MemoizeAllEnumerable<T>.LinkedList(enumerator, enumerator.Current, gate);
+            enumerator.Dispose();
+            return (EnumerableEx.MemoizeAllEnumerable<T>.LinkedList) null;
+          }
+        }
+      }
+    }
+    private sealed class MemoizeEnumerable<T> : IEnumerable<T>, IEnumerable
+    {
+      private EnumerableEx.MemoizeEnumerable<T>.Starter m_starter;
+      private IEnumerable<T> m_source;
+      private object m_gate;
+      private int m_bufferSize;
+      public MemoizeEnumerable(IEnumerable<T> source)
+        : this(source, 0)
+      {
+      }
+      public MemoizeEnumerable(IEnumerable<T> source, int bufferSize)
+      {
+        this.m_gate = new object();
+        this.m_source = source;
+        this.m_bufferSize = bufferSize;
+      }
+      public IEnumerator<T> GetEnumerator()
+      {
+        if (this.m_source != null)
+        {
+          lock (this.m_gate)
+          {
+            if (this.m_source != null)
+            {
+              this.m_starter = new EnumerableEx.MemoizeEnumerable<T>.Starter(this.m_source, this.m_gate, this.m_bufferSize);
+              this.m_source = (IEnumerable<T>) null;
+            }
+          }
+        }
+        return this.m_starter.WalkList();
+      }
+      IEnumerator IEnumerable.GetEnumerator()
+      {
+        return (IEnumerator) this.GetEnumerator();
+      }
+      private sealed class Starter
+      {
+        private Dictionary<IEnumerator<T>, int> m_positions;
+        private int m_position;
+        private int m_bufferSize;
+        private object m_gate;
+        public EnumerableEx.MemoizeEnumerable<T>.LinkedList Current { get; set; }
+        public Starter(IEnumerable<T> source, object gate, int bufferSize)
+        {
+          this.Current = EnumerableEx.MemoizeEnumerable<T>.LinkedList.Create(EnumerableEx.Materialize<T>(source).GetEnumerator(), (Notification<T>) null, gate);
+          this.m_position = 0;
+          this.m_bufferSize = bufferSize;
+          this.m_gate = gate;
+          this.m_positions = new Dictionary<IEnumerator<T>, int>();
+        }
+        public IEnumerator<T> WalkList()
+        {
+          return (IEnumerator<T>) new EnumerableEx.MemoizeEnumerable<T>.Starter.Enumerator(this);
+        }
+        internal void Add(IEnumerator<T> enumerator)
+        {
+          lock (this.m_gate)
+            this.m_positions[enumerator] = this.m_position;
+        }
+        internal void Remove(IEnumerator<T> enumerator)
+        {
+          lock (this.m_gate)
+            this.m_positions.Remove(enumerator);
+        }
+        private void MoveForward(IEnumerator<T> enumerator)
+        {
+          lock (this.m_gate)
+          {
+            if (this.m_positions[enumerator] == int.MaxValue)
+              throw new InvalidOperationException("MemoizedEnumerable can only be used for sequences holding less than Int32.MaxValue values.");
+            Dictionary<IEnumerator<T>, int> local_5;
+            IEnumerator<T> local_6;
+            (local_5 = this.m_positions)[local_6 = enumerator] = local_5[local_6] + 1;
+            int local_0 = Math.Max(0, Enumerable.Max((IEnumerable<int>) this.m_positions.Values) - this.m_bufferSize);
+            int local_1 = local_0 - this.m_position;
+            if (local_1 > 0)
+            {
+              for (int local_2 = 0; local_2 < local_1; ++local_2)
+                this.Current = this.Current.Next;
+            }
+            this.m_position = local_0;
+          }
+        }
+        private sealed class Enumerator : IEnumerator<T>, IDisposable, IEnumerator
+        {
+          private EnumerableEx.MemoizeEnumerable<T>.LinkedList m_current;
+          private EnumerableEx.MemoizeEnumerable<T>.Starter m_starter;
+          public T Current
+          {
+            get
+            {
+              return this.m_current.Current.Value;
+            }
+          }
+          object IEnumerator.Current
+          {
+            get
+            {
+              return (object) this.Current;
+            }
+          }
+          public Enumerator(EnumerableEx.MemoizeEnumerable<T>.Starter starter)
+          {
+            this.m_starter = starter;
+            this.m_current = starter.Current;
+            this.m_starter.Add((IEnumerator<T>) this);
+          }
+          public bool MoveNext()
+          {
+            if (this.m_current == null)
+              return false;
+            this.m_current = this.m_current.Next;
+            bool flag = this.m_current != null;
+            this.m_starter.MoveForward((IEnumerator<T>) this);
+            return flag;
+          }
+          public void Dispose()
+          {
+            this.m_starter.Remove((IEnumerator<T>) this);
+            this.m_starter = (EnumerableEx.MemoizeEnumerable<T>.Starter) null;
+            this.m_current = (EnumerableEx.MemoizeEnumerable<T>.LinkedList) null;
+          }
+          public void Reset()
+          {
+            throw new NotSupportedException();
+          }
+        }
+      }
+      private class LinkedList
+      {
+        private IEnumerator<Notification<T>> m_enumerator;
+        private EnumerableEx.MemoizeEnumerable<T>.LinkedList m_next;
+        private object m_gate;
+        public EnumerableEx.MemoizeEnumerable<T>.LinkedList Next
+        {
+          get
+          {
+            if (this.m_enumerator != null)
+            {
+              lock (this.m_gate)
+              {
+                if (this.m_enumerator != null)
+                {
+                  this.m_next = this.m_enumerator.MoveNext() ? (this.m_enumerator.Current.Kind != NotificationKind.OnCompleted ? EnumerableEx.MemoizeEnumerable<T>.LinkedList.Create(this.m_enumerator, this.m_enumerator.Current, this.m_gate) : (EnumerableEx.MemoizeEnumerable<T>.LinkedList) null) : (EnumerableEx.MemoizeEnumerable<T>.LinkedList) null;
+                  this.m_enumerator = (IEnumerator<Notification<T>>) null;
+                }
+              }
+            }
+            return this.m_next;
+          }
+        }
+        public Notification<T> Current { get; private set; }
+        private LinkedList(IEnumerator<Notification<T>> enumerator, Notification<T> current, object gate)
+        {
+          this.Current = current;
+          this.m_enumerator = enumerator;
+          this.m_gate = gate;
+        }
+        public static EnumerableEx.MemoizeEnumerable<T>.LinkedList Create(IEnumerator<Notification<T>> enumerator, Notification<T> current, object gate)
+        {
+          return new EnumerableEx.MemoizeEnumerable<T>.LinkedList(enumerator, current, gate);
+        }
+      }
+    }
+  }
+}

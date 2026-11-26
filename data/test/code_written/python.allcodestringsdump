@@ -1,0 +1,1972 @@
+import sys
+from ui.main_window import MainWindow
+from PyQt5 import QtWidgets
+if __name__ == "__main__":
+    app = QtWidgets.QApplication(sys.argv)
+    main = MainWindow()
+    main.show()
+    sys.exit(app.exec_())
+import re
+import aiohttp
+from datetime import datetime
+from proxylib.types import ProxyChecker, ProxyStatus, Proxy
+class DefaultChecker(ProxyChecker):
+    default_url = "https://www.google.com/"
+    default_pattern = "google"
+    @classmethod
+    def description(cls) -> str:
+        return "Default(google.com)"
+    @classmethod
+    async def check(
+            cls,
+            session: aiohttp.ClientSession,
+            proxy: Proxy,
+            min_speed_s: int = 15,
+            max_retries: int = 1,
+            url_override: str = "",
+            pattern_override: str = "",
+    ) -> None:
+        url = url_override if len(url_override) > 3 else cls.default_url
+        pattern = pattern_override if len(pattern_override) > 3 else cls.default_pattern
+        now = datetime.now()
+        if "checking_exceptions" not in proxy.runtime_data:
+            proxy.runtime_data["checking_exceptions"] = list()
+        while max_retries:
+            try:
+                async with session.get(url, proxy=proxy.proxy_string.replace("https", "http"),
+                                       timeout=min_speed_s) as response:
+                    text = await response.text()
+                if re.search(pattern, text):
+                    proxy.status = ProxyStatus.GOOD
+                    proxy.runtime_data["checking_elapsed"] = round((datetime.now() - now).total_seconds(), 2)
+                else:
+                    proxy.status = ProxyStatus.BAD
+                return
+            except Exception as e:
+                proxy.runtime_data["checking_exceptions"].append(str(e))
+                proxy.status = ProxyStatus.ERROR
+                max_retries -= 1
+import re
+import aiohttp
+from typing import List
+from proxylib.types import ProxyType, AnonymityLevel, Proxy, ProxyResouse
+class SpysMe(ProxyResouse):
+    url = "http://spys.me/proxy.txt"
+    proxy_pattern: re.Pattern = re.compile("(\d+.\d+.\d+.\d+):(\d+) (\w?\w?)-?(\w?)-?(\w?)")
+    @classmethod
+    def description(cls) -> str:
+        return "spys.me"
+    @classmethod
+    async def parse(
+            cls,
+            session: aiohttp.ClientSession,
+            max_count: int = 200,
+            min_anonymity_level: AnonymityLevel = AnonymityLevel.NONE,
+            types=[t for t in ProxyType],
+            country: str = "",
+            timeout_s: int = 10
+    ) -> List[Proxy]:
+        proxies = []
+        async with session.get(cls.url, timeout=timeout_s) as response:
+            text = await response.text()
+        results = re.findall(cls.proxy_pattern, text)
+        for result in results:
+            type_ = ProxyType.HTTPS if result[4] == 'S' else ProxyType.HTTP
+            level = AnonymityLevel.UNKNOWN
+            if result[3] == 'H':
+                level = AnonymityLevel.HIGH
+            elif result[3] == 'A':
+                level = AnonymityLevel.MEDIUM
+            elif result[3] == 'N':
+                level = AnonymityLevel.NONE
+            if level.value < min_anonymity_level.value \
+                    or country not in result[2] \
+                    or type_ not in types \
+                    or len(proxies) >= max_count:
+                continue
+            proxy = Proxy(
+                result[0],
+                int(result[1]),
+                type_,
+                country=result[2],
+                anonymity=level,
+                source='spys.me'
+            )
+            proxies.append(proxy)
+        return proxies
+import aiohttp
+from abc import ABC, abstractmethod
+from typing import List, Dict
+from enum import Enum
+class ProxyStatus(Enum):
+    UNKNOWN = 0
+    ERROR = 1
+    BAD = 2
+    BANNED = 3
+    GOOD = 4
+class AnonymityLevel(Enum):
+    UNKNOWN = 0
+    NONE = 1
+    LOW = 2
+    MEDIUM = 3
+    HIGH = 4
+class ProxyType(Enum):
+    HTTP = 0
+    HTTPS = 1
+    SOCKS4 = 2
+    SOCKS5 = 3
+class Proxy:
+    __slots__ = (
+        'host',
+        'port',
+        'proxy_type',
+        'anonymity',
+        'status',
+        'country',
+        'source',
+        'login',
+        'password',
+        'proxy_string',
+        'runtime_data',
+    )
+    def __init__(self,
+                 host: str,
+                 port: int,
+                 proxy_type: ProxyType,
+                 anonymity: AnonymityLevel = AnonymityLevel.UNKNOWN,
+                 status: ProxyStatus = ProxyStatus.UNKNOWN,
+                 country: str = "",
+                 source: str = "",
+                 user: str = "",
+                 password: str = "",
+                 runtime_data: Dict = None
+                 ):
+        self.host = host
+        self.port = port
+        self.login = user
+        self.password = password
+        self.anonymity = anonymity
+        self.proxy_type = proxy_type
+        self.country = country
+        self.source = source
+        self.status = status
+        self.runtime_data = runtime_data or dict()
+        self.proxy_string = "{0}://{1}:{2}@{3}:{4}".format(
+            proxy_type.name.lower(), user, password, host, port
+        )
+    def __eq__(self, other):
+        return self.proxy_string == other.proxy_string
+    def __hash__(self):
+        return hash(self.proxy_string)
+    def to_dict(self) -> Dict[str, str]:
+        dict_ = {}
+        for key in self.__slots__:
+            this = getattr(self, key, None)
+            if isinstance(this, Enum):
+                dict_[key] = this.name
+            else:
+                dict_[key] = str(this)
+        return dict_
+class ProxyResouse(ABC):
+    @classmethod
+    @abstractmethod
+    def description(cls) -> str:
+        pass
+    @classmethod
+    @abstractmethod
+    async def parse(
+            cls,
+            session: aiohttp.ClientSession,
+            max_count: int = 200,
+            min_anonymity_level: AnonymityLevel = AnonymityLevel.NONE,
+            types=[t for t in ProxyType],
+            country: str = '',
+            timeout_s: int = 10
+    ) -> List[Proxy]:
+        pass
+class ProxyChecker(ABC):
+    @classmethod
+    @abstractmethod
+    def description(cls) -> str:
+        pass
+    @classmethod
+    @abstractmethod
+    async def check(
+            cls,
+            session: aiohttp.ClientSession,
+            proxy: Proxy,
+            min_speed_s: int = 15,
+            max_retries: int = 1,
+            url_override: str = "",
+            pattern_override: str = "",
+    ) -> None:
+        pass
+import json
+import re
+import math
+import asyncio
+import aiohttp
+from threading import Thread
+from typing import List, Set, Callable, Any, Union
+from aiosocksy.connector import ProxyConnector, ProxyClientRequest
+from proxylib.types import ProxyStatus, Proxy, ProxyType, AnonymityLevel
+class ProxyContainer:
+    proxy_pattern: re.Pattern = re.compile("(\d+.\d+.\d+.\d+):(\d+).?(\w?\w?\w?\w?\w?\w?)")
+    def __init__(self):
+        self.proxy_list: Set[Proxy] = set()
+    def get_status(self) -> str:
+        statuses_list = self.get_count_all_by_status()
+        return "All: {0}  Working: {1}({2}%)  Bad: {3}  Banned: {4}  Error: {5}  Unknown: {6}  Ready: 0".format(
+            len(self.proxy_list),
+            statuses_list[ProxyStatus.GOOD.value],
+            math.floor(statuses_list[ProxyStatus.GOOD.value] / len(self.proxy_list) * 100) if self.proxy_list else 0,
+            statuses_list[ProxyStatus.BAD.value],
+            statuses_list[ProxyStatus.BANNED.value],
+            statuses_list[ProxyStatus.ERROR.value],
+            statuses_list[ProxyStatus.UNKNOWN.value])
+    def get_count_all_by_status(self) -> List[int]:
+        statuses_count = [0] * len(ProxyStatus)
+        for proxy in self.proxy_list:
+            statuses_count[proxy.status.value] += 1
+        return statuses_count
+    def get_all_with_status(self, status_list: List[int]) -> List[Proxy]:
+        result_list = []
+        for proxy in self.proxy_list:
+            if proxy.status in status_list:
+                result_list.append(proxy)
+        return result_list
+    def add_new_list(self, new_list: List[Proxy]) -> int:
+        last_count = len(self.proxy_list)
+        self.proxy_list.update(new_list)
+        return len(self.proxy_list) - last_count
+    def delete_all_with_status(self, status_list: List[int]) -> int:
+        delete_list = self.get_all_with_status(status_list)
+        for d in delete_list:
+            self.proxy_list.remove(d)
+        return len(delete_list)
+    def dump_all_with_status_json(self, status_list: List[int]) -> str:
+        output_string = "["
+        for proxy in self.get_all_with_status(status_list):
+            proxy_dict = proxy.to_dict()
+            del proxy_dict['runtime_data']
+            output_string += json.dumps(proxy_dict)
+            output_string += ","
+        output_string = output_string[:-1]
+        output_string += "]"
+        return output_string
+    def dump_all_with_status_txt(self, status_list: List[int]) -> str:
+        return "".join(["{0}:{1} {2}\n".format(proxy.host, proxy.port, proxy.proxy_type.name)
+                        for proxy in self.get_all_with_status(status_list)])
+    def add_from_txt(self, raw: str, on_missing_type: Callable[[], ProxyType]) -> int:
+        add_list = []
+        default_type = None
+        results = re.findall(self.proxy_pattern, raw)
+        for result in results:
+            try:
+                this_type = ProxyType[result[2]]
+            except KeyError:
+                if not default_type:
+                    default_type = on_missing_type()
+                this_type = default_type
+            add_list.append(Proxy(result[0], int(result[1]), this_type))
+        return self.add_new_list(add_list)
+    def add_from_json(self, raw: str) -> int:
+        add_list = []
+        proxies = json.loads(raw)
+        for proxy in proxies:
+            add_list.append(Proxy(
+                proxy['host'],
+                int(proxy['port']),
+                ProxyType[proxy['proxy_type']],
+                AnonymityLevel[proxy['anonymity']],
+                ProxyStatus[proxy['status']],
+                proxy['country'],
+                proxy['source'],
+                proxy['login'],
+                proxy['password']
+            ))
+        return self.add_new_list(add_list)
+class EventLoopThread:
+    def __init__(self):
+        self.loop = asyncio.new_event_loop()
+        self.t = Thread(target=self.start_background_loop, args=(self.loop,), daemon=True)
+        self.t.start()
+    def start_background_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        asyncio.set_event_loop(loop)
+        loop.run_forever()
+    def multiple_http_works(self, on_start: Callable[[None], None], on_end: Callable[[List[Any]], None],
+                            elements: List[Union[Proxy, Any]], max_concurrent_workers: int,
+                            worker: Callable[[aiohttp.ClientSession, Union[Proxy, Any], ...], Any], *worker_args,
+                            **worker_kwargs) -> None:
+        async def __work():
+            semaphore = asyncio.Semaphore(max_concurrent_workers)
+            session = aiohttp.ClientSession(connector=ProxyConnector(), request_class=ProxyClientRequest)
+            async def __task(element: Union[Proxy, Any]):
+                async with semaphore:
+                    return await worker(session, element, *worker_args, **worker_kwargs)
+            on_start()
+            tasks = [self.loop.create_task(__task(element)) for element in elements]
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            await session.close()
+            on_end(results)
+        asyncio.run_coroutine_threadsafe(__work(), self.loop)
+    def single_http_work(self, on_start: Callable[[None], None], on_end: Callable[[Any], None],
+                         worker: Callable[[aiohttp.ClientSession, ...], Any], *worker_args, **worker_kwargs) -> None:
+        async def __work():
+            session = aiohttp.ClientSession(connector=ProxyConnector(), request_class=ProxyClientRequest)
+            on_start()
+            results = await asyncio.gather(self.loop.create_task(worker(session, *worker_args, **worker_kwargs)),
+                                           return_exceptions=True)
+            on_end(results[0])
+            await session.close()
+        asyncio.run_coroutine_threadsafe(__work(), self.loop)
+# -*- coding: utf-8 -*-
+# Form implementation generated from reading ui file 'E:\WORKS\Python\py_qt_test\ui\main_window.ui'
+#
+# Created by: PyQt5 UI code generator 5.13.0
+#
+# WARNING! All changes made in this file will be lost!
+from PyQt5 import QtCore, QtGui, QtWidgets
+class Ui_MainWindow(object):
+    def setupUi(self, MainWindow):
+        MainWindow.setObjectName("MainWindow")
+        MainWindow.resize(970, 510)
+        font = QtGui.QFont()
+        font.setPointSize(8)
+        MainWindow.setFont(font)
+        self.centralWidget = QtWidgets.QWidget(MainWindow)
+        self.centralWidget.setObjectName("centralWidget")
+        self.proxies_table = QtWidgets.QTableView(self.centralWidget)
+        self.proxies_table.setGeometry(QtCore.QRect(0, 260, 460, 250))
+        self.proxies_table.setObjectName("proxies_table")
+        self.groupBox = QtWidgets.QGroupBox(self.centralWidget)
+        self.groupBox.setGeometry(QtCore.QRect(10, 10, 261, 241))
+        self.groupBox.setAlignment(QtCore.Qt.AlignCenter)
+        self.groupBox.setObjectName("groupBox")
+        self.groupBox_2 = QtWidgets.QGroupBox(self.groupBox)
+        self.groupBox_2.setGeometry(QtCore.QRect(0, 5, 91, 251))
+        self.groupBox_2.setTitle("")
+        self.groupBox_2.setObjectName("groupBox_2")
+        self.resourses_list = QtWidgets.QListWidget(self.groupBox_2)
+        self.resourses_list.setGeometry(QtCore.QRect(0, 0, 91, 231))
+        self.resourses_list.setObjectName("resourses_list")
+        self.country_edit = QtWidgets.QLineEdit(self.groupBox)
+        self.country_edit.setGeometry(QtCore.QRect(102, 70, 141, 20))
+        self.country_edit.setObjectName("country_edit")
+        self.label = QtWidgets.QLabel(self.groupBox)
+        self.label.setGeometry(QtCore.QRect(150, 50, 47, 13))
+        self.label.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.label.setObjectName("label")
+        self.http_checkbox = QtWidgets.QCheckBox(self.groupBox)
+        self.http_checkbox.setGeometry(QtCore.QRect(100, 100, 51, 16))
+        self.http_checkbox.setChecked(True)
+        self.http_checkbox.setObjectName("http_checkbox")
+        self.https_checkbox = QtWidgets.QCheckBox(self.groupBox)
+        self.https_checkbox.setGeometry(QtCore.QRect(190, 100, 51, 16))
+        self.https_checkbox.setChecked(True)
+        self.https_checkbox.setObjectName("https_checkbox")
+        self.socks4_checkbox = QtWidgets.QCheckBox(self.groupBox)
+        self.socks4_checkbox.setGeometry(QtCore.QRect(100, 120, 61, 16))
+        self.socks4_checkbox.setChecked(True)
+        self.socks4_checkbox.setObjectName("socks4_checkbox")
+        self.socks5_checkbox = QtWidgets.QCheckBox(self.groupBox)
+        self.socks5_checkbox.setGeometry(QtCore.QRect(190, 120, 61, 16))
+        self.socks5_checkbox.setChecked(True)
+        self.socks5_checkbox.setObjectName("socks5_checkbox")
+        self.anonymity_combobox = QtWidgets.QComboBox(self.groupBox)
+        self.anonymity_combobox.setGeometry(QtCore.QRect(100, 170, 71, 22))
+        self.anonymity_combobox.setObjectName("anonymity_combobox")
+        self.anonymity_combobox.addItem("")
+        self.anonymity_combobox.addItem("")
+        self.anonymity_combobox.addItem("")
+        self.anonymity_combobox.addItem("")
+        self.anonymity_combobox.addItem("")
+        self.label_2 = QtWidgets.QLabel(self.groupBox)
+        self.label_2.setGeometry(QtCore.QRect(110, 150, 61, 16))
+        self.label_2.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.label_2.setObjectName("label_2")
+        self.max_count_spinbox = QtWidgets.QSpinBox(self.groupBox)
+        self.max_count_spinbox.setGeometry(QtCore.QRect(190, 170, 61, 22))
+        self.max_count_spinbox.setMinimum(1)
+        self.max_count_spinbox.setMaximum(100000)
+        self.max_count_spinbox.setProperty("value", 200)
+        self.max_count_spinbox.setObjectName("max_count_spinbox")
+        self.label_3 = QtWidgets.QLabel(self.groupBox)
+        self.label_3.setGeometry(QtCore.QRect(200, 150, 61, 16))
+        self.label_3.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.label_3.setObjectName("label_3")
+        self.label_4 = QtWidgets.QLabel(self.groupBox)
+        self.label_4.setGeometry(QtCore.QRect(110, 200, 61, 16))
+        self.label_4.setObjectName("label_4")
+        self.timeout_spinbox = QtWidgets.QSpinBox(self.groupBox)
+        self.timeout_spinbox.setGeometry(QtCore.QRect(190, 200, 61, 22))
+        self.timeout_spinbox.setMinimum(1)
+        self.timeout_spinbox.setMaximum(600)
+        self.timeout_spinbox.setProperty("value", 15)
+        self.timeout_spinbox.setObjectName("timeout_spinbox")
+        self.pharse_button = QtWidgets.QPushButton(self.groupBox)
+        self.pharse_button.setGeometry(QtCore.QRect(140, 20, 71, 21))
+        self.pharse_button.setObjectName("pharse_button")
+        self.console = QtWidgets.QTextEdit(self.centralWidget)
+        self.console.setGeometry(QtCore.QRect(460, 260, 510, 250))
+        palette = QtGui.QPalette()
+        brush = QtGui.QBrush(QtGui.QColor(0, 0, 0))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Active, QtGui.QPalette.WindowText, brush)
+        brush = QtGui.QBrush(QtGui.QColor(85, 170, 255))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Active, QtGui.QPalette.Button, brush)
+        brush = QtGui.QBrush(QtGui.QColor(213, 234, 255))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Active, QtGui.QPalette.Light, brush)
+        brush = QtGui.QBrush(QtGui.QColor(149, 202, 255))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Active, QtGui.QPalette.Midlight, brush)
+        brush = QtGui.QBrush(QtGui.QColor(42, 85, 127))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Active, QtGui.QPalette.Dark, brush)
+        brush = QtGui.QBrush(QtGui.QColor(56, 113, 170))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Active, QtGui.QPalette.Mid, brush)
+        brush = QtGui.QBrush(QtGui.QColor(0, 0, 0))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Active, QtGui.QPalette.Text, brush)
+        brush = QtGui.QBrush(QtGui.QColor(255, 255, 255))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Active, QtGui.QPalette.BrightText, brush)
+        brush = QtGui.QBrush(QtGui.QColor(0, 0, 0))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Active, QtGui.QPalette.ButtonText, brush)
+        brush = QtGui.QBrush(QtGui.QColor(255, 255, 255))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Active, QtGui.QPalette.Base, brush)
+        brush = QtGui.QBrush(QtGui.QColor(85, 170, 255))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Active, QtGui.QPalette.Window, brush)
+        brush = QtGui.QBrush(QtGui.QColor(0, 0, 0))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Active, QtGui.QPalette.Shadow, brush)
+        brush = QtGui.QBrush(QtGui.QColor(170, 212, 255))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Active, QtGui.QPalette.AlternateBase, brush)
+        brush = QtGui.QBrush(QtGui.QColor(255, 255, 220))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Active, QtGui.QPalette.ToolTipBase, brush)
+        brush = QtGui.QBrush(QtGui.QColor(0, 0, 0))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Active, QtGui.QPalette.ToolTipText, brush)
+        brush = QtGui.QBrush(QtGui.QColor(0, 0, 0, 128))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Active, QtGui.QPalette.PlaceholderText, brush)
+        brush = QtGui.QBrush(QtGui.QColor(0, 0, 0))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Inactive, QtGui.QPalette.WindowText, brush)
+        brush = QtGui.QBrush(QtGui.QColor(85, 170, 255))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Inactive, QtGui.QPalette.Button, brush)
+        brush = QtGui.QBrush(QtGui.QColor(213, 234, 255))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Inactive, QtGui.QPalette.Light, brush)
+        brush = QtGui.QBrush(QtGui.QColor(149, 202, 255))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Inactive, QtGui.QPalette.Midlight, brush)
+        brush = QtGui.QBrush(QtGui.QColor(42, 85, 127))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Inactive, QtGui.QPalette.Dark, brush)
+        brush = QtGui.QBrush(QtGui.QColor(56, 113, 170))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Inactive, QtGui.QPalette.Mid, brush)
+        brush = QtGui.QBrush(QtGui.QColor(0, 0, 0))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Inactive, QtGui.QPalette.Text, brush)
+        brush = QtGui.QBrush(QtGui.QColor(255, 255, 255))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Inactive, QtGui.QPalette.BrightText, brush)
+        brush = QtGui.QBrush(QtGui.QColor(0, 0, 0))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Inactive, QtGui.QPalette.ButtonText, brush)
+        brush = QtGui.QBrush(QtGui.QColor(255, 255, 255))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Inactive, QtGui.QPalette.Base, brush)
+        brush = QtGui.QBrush(QtGui.QColor(85, 170, 255))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Inactive, QtGui.QPalette.Window, brush)
+        brush = QtGui.QBrush(QtGui.QColor(0, 0, 0))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Inactive, QtGui.QPalette.Shadow, brush)
+        brush = QtGui.QBrush(QtGui.QColor(170, 212, 255))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Inactive, QtGui.QPalette.AlternateBase, brush)
+        brush = QtGui.QBrush(QtGui.QColor(255, 255, 220))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Inactive, QtGui.QPalette.ToolTipBase, brush)
+        brush = QtGui.QBrush(QtGui.QColor(0, 0, 0))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Inactive, QtGui.QPalette.ToolTipText, brush)
+        brush = QtGui.QBrush(QtGui.QColor(0, 0, 0, 128))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Inactive, QtGui.QPalette.PlaceholderText, brush)
+        brush = QtGui.QBrush(QtGui.QColor(42, 85, 127))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Disabled, QtGui.QPalette.WindowText, brush)
+        brush = QtGui.QBrush(QtGui.QColor(85, 170, 255))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Disabled, QtGui.QPalette.Button, brush)
+        brush = QtGui.QBrush(QtGui.QColor(213, 234, 255))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Disabled, QtGui.QPalette.Light, brush)
+        brush = QtGui.QBrush(QtGui.QColor(149, 202, 255))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Disabled, QtGui.QPalette.Midlight, brush)
+        brush = QtGui.QBrush(QtGui.QColor(42, 85, 127))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Disabled, QtGui.QPalette.Dark, brush)
+        brush = QtGui.QBrush(QtGui.QColor(56, 113, 170))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Disabled, QtGui.QPalette.Mid, brush)
+        brush = QtGui.QBrush(QtGui.QColor(42, 85, 127))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Disabled, QtGui.QPalette.Text, brush)
+        brush = QtGui.QBrush(QtGui.QColor(255, 255, 255))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Disabled, QtGui.QPalette.BrightText, brush)
+        brush = QtGui.QBrush(QtGui.QColor(42, 85, 127))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Disabled, QtGui.QPalette.ButtonText, brush)
+        brush = QtGui.QBrush(QtGui.QColor(85, 170, 255))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Disabled, QtGui.QPalette.Base, brush)
+        brush = QtGui.QBrush(QtGui.QColor(85, 170, 255))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Disabled, QtGui.QPalette.Window, brush)
+        brush = QtGui.QBrush(QtGui.QColor(0, 0, 0))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Disabled, QtGui.QPalette.Shadow, brush)
+        brush = QtGui.QBrush(QtGui.QColor(85, 170, 255))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Disabled, QtGui.QPalette.AlternateBase, brush)
+        brush = QtGui.QBrush(QtGui.QColor(255, 255, 220))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Disabled, QtGui.QPalette.ToolTipBase, brush)
+        brush = QtGui.QBrush(QtGui.QColor(0, 0, 0))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Disabled, QtGui.QPalette.ToolTipText, brush)
+        brush = QtGui.QBrush(QtGui.QColor(0, 0, 0, 128))
+        brush.setStyle(QtCore.Qt.SolidPattern)
+        palette.setBrush(QtGui.QPalette.Disabled, QtGui.QPalette.PlaceholderText, brush)
+        self.console.setPalette(palette)
+        font = QtGui.QFont()
+        font.setPointSize(10)
+        font.setBold(False)
+        font.setWeight(50)
+        self.console.setFont(font)
+        self.console.setReadOnly(True)
+        self.console.setObjectName("console")
+        self.groupBox_3 = QtWidgets.QGroupBox(self.centralWidget)
+        self.groupBox_3.setGeometry(QtCore.QRect(280, 10, 371, 241))
+        self.groupBox_3.setAlignment(QtCore.Qt.AlignCenter)
+        self.groupBox_3.setObjectName("groupBox_3")
+        self.export_button = QtWidgets.QPushButton(self.groupBox_3)
+        self.export_button.setGeometry(QtCore.QRect(30, 120, 75, 23))
+        self.export_button.setObjectName("export_button")
+        self.status_list = QtWidgets.QListWidget(self.groupBox_3)
+        self.status_list.setGeometry(QtCore.QRect(10, 15, 111, 91))
+        self.status_list.setObjectName("status_list")
+        item = QtWidgets.QListWidgetItem()
+        item.setFlags(QtCore.Qt.ItemIsDragEnabled|QtCore.Qt.ItemIsUserCheckable|QtCore.Qt.ItemIsEnabled)
+        item.setCheckState(QtCore.Qt.Checked)
+        self.status_list.addItem(item)
+        item = QtWidgets.QListWidgetItem()
+        item.setFlags(QtCore.Qt.ItemIsDragEnabled|QtCore.Qt.ItemIsUserCheckable|QtCore.Qt.ItemIsEnabled)
+        item.setCheckState(QtCore.Qt.Checked)
+        self.status_list.addItem(item)
+        item = QtWidgets.QListWidgetItem()
+        item.setFlags(QtCore.Qt.ItemIsDragEnabled|QtCore.Qt.ItemIsUserCheckable|QtCore.Qt.ItemIsEnabled)
+        item.setCheckState(QtCore.Qt.Checked)
+        self.status_list.addItem(item)
+        item = QtWidgets.QListWidgetItem()
+        item.setFlags(QtCore.Qt.ItemIsDragEnabled|QtCore.Qt.ItemIsUserCheckable|QtCore.Qt.ItemIsEnabled)
+        item.setCheckState(QtCore.Qt.Checked)
+        self.status_list.addItem(item)
+        item = QtWidgets.QListWidgetItem()
+        item.setFlags(QtCore.Qt.ItemIsDragEnabled|QtCore.Qt.ItemIsUserCheckable|QtCore.Qt.ItemIsEnabled)
+        item.setCheckState(QtCore.Qt.Checked)
+        self.status_list.addItem(item)
+        self.import_button = QtWidgets.QPushButton(self.groupBox_3)
+        self.import_button.setGeometry(QtCore.QRect(30, 160, 75, 23))
+        self.import_button.setObjectName("import_button")
+        self.clear_button = QtWidgets.QPushButton(self.groupBox_3)
+        self.clear_button.setGeometry(QtCore.QRect(30, 200, 75, 23))
+        self.clear_button.setObjectName("clear_button")
+        self.label_6 = QtWidgets.QLabel(self.groupBox_3)
+        self.label_6.setGeometry(QtCore.QRect(140, 20, 47, 13))
+        self.label_6.setObjectName("label_6")
+        self.checking_retries_spinbox = QtWidgets.QSpinBox(self.groupBox_3)
+        self.checking_retries_spinbox.setGeometry(QtCore.QRect(130, 40, 61, 21))
+        self.checking_retries_spinbox.setMinimum(1)
+        self.checking_retries_spinbox.setMaximum(25)
+        self.checking_retries_spinbox.setProperty("value", 1)
+        self.checking_retries_spinbox.setObjectName("checking_retries_spinbox")
+        self.checking_start_button = QtWidgets.QPushButton(self.groupBox_3)
+        self.checking_start_button.setGeometry(QtCore.QRect(200, 40, 75, 23))
+        sizePolicy = QtWidgets.QSizePolicy(QtWidgets.QSizePolicy.Minimum, QtWidgets.QSizePolicy.Preferred)
+        sizePolicy.setHorizontalStretch(0)
+        sizePolicy.setVerticalStretch(0)
+        sizePolicy.setHeightForWidth(self.checking_start_button.sizePolicy().hasHeightForWidth())
+        self.checking_start_button.setSizePolicy(sizePolicy)
+        self.checking_start_button.setObjectName("checking_start_button")
+        self.label_7 = QtWidgets.QLabel(self.groupBox_3)
+        self.label_7.setGeometry(QtCore.QRect(130, 70, 61, 16))
+        self.label_7.setObjectName("label_7")
+        self.checking_timeout_spinbox = QtWidgets.QSpinBox(self.groupBox_3)
+        self.checking_timeout_spinbox.setGeometry(QtCore.QRect(130, 90, 61, 21))
+        self.checking_timeout_spinbox.setMinimum(1)
+        self.checking_timeout_spinbox.setMaximum(600)
+        self.checking_timeout_spinbox.setProperty("value", 15)
+        self.checking_timeout_spinbox.setObjectName("checking_timeout_spinbox")
+        self.label_5 = QtWidgets.QLabel(self.groupBox_3)
+        self.label_5.setGeometry(QtCore.QRect(220, 70, 47, 13))
+        self.label_5.setObjectName("label_5")
+        self.checking_threads_spinbox = QtWidgets.QSpinBox(self.groupBox_3)
+        self.checking_threads_spinbox.setGeometry(QtCore.QRect(210, 90, 61, 21))
+        self.checking_threads_spinbox.setMinimum(1)
+        self.checking_threads_spinbox.setMaximum(500)
+        self.checking_threads_spinbox.setProperty("value", 25)
+        self.checking_threads_spinbox.setObjectName("checking_threads_spinbox")
+        self.label_8 = QtWidgets.QLabel(self.groupBox_3)
+        self.label_8.setGeometry(QtCore.QRect(180, 130, 47, 13))
+        self.label_8.setObjectName("label_8")
+        self.checking_url_edit = QtWidgets.QLineEdit(self.groupBox_3)
+        self.checking_url_edit.setGeometry(QtCore.QRect(120, 150, 151, 20))
+        self.checking_url_edit.setObjectName("checking_url_edit")
+        self.checking_pattern_edit = QtWidgets.QLineEdit(self.groupBox_3)
+        self.checking_pattern_edit.setGeometry(QtCore.QRect(120, 200, 151, 20))
+        self.checking_pattern_edit.setObjectName("checking_pattern_edit")
+        self.label_9 = QtWidgets.QLabel(self.groupBox_3)
+        self.label_9.setGeometry(QtCore.QRect(170, 180, 47, 13))
+        self.label_9.setObjectName("label_9")
+        self.checkers_list = QtWidgets.QListWidget(self.groupBox_3)
+        self.checkers_list.setGeometry(QtCore.QRect(280, 6, 91, 231))
+        self.checkers_list.setObjectName("checkers_list")
+        MainWindow.setCentralWidget(self.centralWidget)
+        self.retranslateUi(MainWindow)
+        QtCore.QMetaObject.connectSlotsByName(MainWindow)
+    def retranslateUi(self, MainWindow):
+        _translate = QtCore.QCoreApplication.translate
+        MainWindow.setWindowTitle(_translate("MainWindow", "MainWindow"))
+        self.groupBox.setTitle(_translate("MainWindow", " Parsing"))
+        self.label.setText(_translate("MainWindow", "Counties"))
+        self.http_checkbox.setText(_translate("MainWindow", "HTTP"))
+        self.https_checkbox.setText(_translate("MainWindow", "HTTPS"))
+        self.socks4_checkbox.setText(_translate("MainWindow", "SOCKS4"))
+        self.socks5_checkbox.setText(_translate("MainWindow", "SOCKS5"))
+        self.anonymity_combobox.setItemText(0, _translate("MainWindow", "All"))
+        self.anonymity_combobox.setItemText(1, _translate("MainWindow", "None"))
+        self.anonymity_combobox.setItemText(2, _translate("MainWindow", "Low"))
+        self.anonymity_combobox.setItemText(3, _translate("MainWindow", "Medium"))
+        self.anonymity_combobox.setItemText(4, _translate("MainWindow", "High"))
+        self.label_2.setText(_translate("MainWindow", "Anonymity"))
+        self.label_3.setText(_translate("MainWindow", "Max count"))
+        self.label_4.setText(_translate("MainWindow", "Timeout(s)"))
+        self.pharse_button.setText(_translate("MainWindow", "Pharse"))
+        self.groupBox_3.setTitle(_translate("MainWindow", "Manage/Checking"))
+        self.export_button.setText(_translate("MainWindow", "Export"))
+        __sortingEnabled = self.status_list.isSortingEnabled()
+        self.status_list.setSortingEnabled(False)
+        item = self.status_list.item(0)
+        item.setText(_translate("MainWindow", "Unknown"))
+        item = self.status_list.item(1)
+        item.setText(_translate("MainWindow", "Error/Other"))
+        item = self.status_list.item(2)
+        item.setText(_translate("MainWindow", "Bad"))
+        item = self.status_list.item(3)
+        item.setText(_translate("MainWindow", "Banned"))
+        item = self.status_list.item(4)
+        item.setText(_translate("MainWindow", "Working"))
+        self.status_list.setSortingEnabled(__sortingEnabled)
+        self.import_button.setText(_translate("MainWindow", "Import"))
+        self.clear_button.setText(_translate("MainWindow", "Clear"))
+        self.label_6.setText(_translate("MainWindow", "Retries"))
+        self.checking_start_button.setText(_translate("MainWindow", "Start"))
+        self.label_7.setText(_translate("MainWindow", "Timeout (s)"))
+        self.label_5.setText(_translate("MainWindow", "Threads"))
+        self.label_8.setText(_translate("MainWindow", "Url"))
+        self.label_9.setText(_translate("MainWindow", "Pattern"))
+if __name__ == "__main__":
+    import sys
+    app = QtWidgets.QApplication(sys.argv)
+    MainWindow = QtWidgets.QMainWindow()
+    ui = Ui_MainWindow()
+    ui.setupUi(MainWindow)
+    MainWindow.show()
+    sys.exit(app.exec_())
+# -*- coding: utf-8 -*-
+from datetime import datetime
+from typing import Union, List, Type
+from functools import wraps
+from PyQt5 import QtGui, QtWidgets, QtCore
+from PyQt5.QtGui import QTextCursor, QColor
+from PyQt5.QtCore import pyqtSlot, Qt
+from PyQt5.QtWidgets import QMainWindow, QMessageBox, QPushButton
+import proxylib.resources
+import proxylib.checkers
+from ui.Ui_main_window import Ui_MainWindow
+from proxylib.utils import EventLoopThread, ProxyContainer
+from proxylib.types import ProxyResouse, ProxyChecker, Proxy, ProxyType, AnonymityLevel, ProxyStatus
+from ui.ui_utils import (get_module_subclasses,
+                         display_messagebox_with_buttons,
+                         get_selected_list_widget_items_for_enum)
+def synchronized_ui(method):
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        if self.background_executing_tasks_count == 0:
+            method(self, *args, **kwargs)
+        else:
+            self.log_write_line("Another task already in queue", 'error')
+    return wrapper
+def update_ui_after(method):
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        if method(self, *args, **kwargs):
+            self.update_ui()
+    return wrapper
+class MainWindow(QMainWindow, Ui_MainWindow):
+    log_write_line_signal = QtCore.pyqtSignal(str, str)
+    update_ui_signal = QtCore.pyqtSignal()
+    version = "py_proxytool v0.2"
+    colours = {"error": QColor(255, 0, 0), "success": QColor(0, 153, 0), "warn": QColor(0, 0, 255),
+               "default": QColor(0, 0, 0)}
+    log_time_format = "%Y-%m-%d %H:%M:%S"
+    def __init__(self, parent=None):
+        super(MainWindow, self).__init__(parent)
+        self.setupUi(self)
+        self.setFixedSize(self.size())
+        self.setWindowIcon(QtGui.QIcon('icon.png'))
+        self.proxies_table_model = QtGui.QStandardItemModel()
+        self.proxies_table.setModel(self.proxies_table_model)
+        self.proxies_table_model.setHorizontalHeaderLabels(Proxy.__slots__)
+        self.proxy_container = ProxyContainer()
+        self.background_thread = EventLoopThread()
+        self.background_executing_tasks_count: int = 0
+        self.resources: List[Type[ProxyResouse]] = get_module_subclasses(proxylib.resources, ProxyResouse)
+        self.checkers: List[Type[ProxyChecker]] = get_module_subclasses(proxylib.checkers, ProxyChecker)
+        self.log_write_line_signal.connect(self.log_write_line, QtCore.Qt.QueuedConnection)
+        self.update_ui_signal.connect(self.update_ui, QtCore.Qt.QueuedConnection)
+        for list_widget, checkboxes in zip(
+                (self.resourses_list, self.checkers_list),
+                ([resource.description() for resource in self.resources],
+                 [checker.description() for checker in self.checkers])):
+            for checkbox in checkboxes:
+                item = QtWidgets.QListWidgetItem()
+                item.setText(checkbox)
+                item.setFlags(QtCore.Qt.ItemIsDragEnabled | QtCore.Qt.ItemIsUserCheckable | QtCore.Qt.ItemIsEnabled)
+                item.setCheckState(QtCore.Qt.Checked)
+                list_widget.addItem(item)
+        self.update_ui()
+        self.log_write_line("{0} started".format(self.version))
+    @QtCore.pyqtSlot()
+    def update_ui(self):
+        self.setWindowTitle(self.proxy_container.get_status())
+        self.proxies_table_model.removeRows(0, self.proxies_table_model.rowCount())
+        row = 0
+        for proxy in self.proxy_container.proxy_list:
+            column = 0
+            for value in proxy.to_dict().values():
+                self.proxies_table_model.setItem(row, column, QtGui.QStandardItem(value))
+                column += 1
+            row += 1
+    @QtCore.pyqtSlot(str, str, str)
+    def log_write_line(self, text: str, colour: str = "default", time_format: str = None):
+        self.console.setTextColor(self.colours[colour])
+        self.console.append(
+            "[{0}] {1}".format(datetime.now().strftime(time_format if time_format else self.log_time_format), text))
+        self.console.moveCursor(QTextCursor.End)
+    # TODO: refactor more!
+    @pyqtSlot(QtWidgets.QListWidgetItem)
+    def on_checkers_list_itemChanged(self, item):
+        if item.checkState() == Qt.Checked:
+            for i in range(self.checkers_list.count()):
+                if self.checkers_list.item(i).text() != item.text():
+                    self.checkers_list.item(i).setCheckState(Qt.Unchecked)
+    @synchronized_ui
+    @pyqtSlot()
+    def on_pharse_button_pressed(self):
+        selected_types = []
+        if self.http_checkbox.isChecked():
+            selected_types.append(ProxyType.HTTP)
+        if self.https_checkbox.isChecked():
+            selected_types.append(ProxyType.HTTPS)
+        if self.socks4_checkbox.isChecked():
+            selected_types.append(ProxyType.SOCKS4)
+        if self.socks5_checkbox.isChecked():
+            selected_types.append(ProxyType.SOCKS5)
+        if len(selected_types) == 0:
+            self.log_write_line("Proxy type not selected", 'error')
+            return False
+        def on_start():
+            self.background_executing_tasks_count += 1
+        def on_end(result: Union[Exception, List[Proxy]]):
+            self.background_executing_tasks_count -= 1
+            if type(result) is Exception:
+                self.log_write_line_signal.emit("An exception was thrown: {}".format(result), 'error')
+                return
+            self.log_write_line_signal.emit("{} results".format(len(result)),
+                                            'success' if len(result) > 0 else 'error')
+            added_count = self.proxy_container.add_new_list(result)
+            self.log_write_line_signal.emit("{} new proxies added".format(added_count),
+                                            'success' if added_count > 0 else 'warn')
+            self.update_ui_signal.emit()
+        started_works = 0
+        for i in range(self.resourses_list.count()):
+            if self.resourses_list.item(i).checkState() == Qt.Checked:
+                self.log_write_line("Parsing {}...".format(self.resourses_list.item(i).text()))
+                self.background_thread.single_http_work(on_start, on_end, self.resources[i].parse,
+                                                        max_count=self.max_count_spinbox.value(),
+                                                        min_anonymity_level=AnonymityLevel(
+                                                            self.anonymity_combobox.currentIndex()),
+                                                        types=selected_types,
+                                                        country=self.country_edit.text(),
+                                                        timeout_s=self.timeout_spinbox.value()
+                                                        )
+                started_works += 1
+        if not started_works:
+            self.log_write_line("No sources selected", 'error')
+    @pyqtSlot()
+    def on_export_button_pressed(self):
+        if len(self.proxy_container.proxy_list) == 0:
+            self.log_write_line("Nothing to dump", 'error')
+            return
+        status_list = get_selected_list_widget_items_for_enum(self.status_list, ProxyStatus)
+        if len(status_list) == 0:
+            self.log_write_line("Status not selected", 'error')
+            return
+        file_path = QtWidgets.QFileDialog.getSaveFileName(None, 'Save',
+                                                          "proxylist_" + datetime.now().strftime("%Y-%m-%d_%H-%M-%S"),
+                                                          'json (*.json);;text (*.txt)')
+        if file_path[0] == '':
+            return
+        try:
+            with open(file_path[0], 'w+') as w:
+                if file_path[0].endswith('.json'):
+                    w.write(self.proxy_container.dump_all_with_status_json(status_list))
+                else:
+                    w.write(self.proxy_container.dump_all_with_status_txt(status_list))
+                self.log_write_line("Successfully dumped", 'success')
+        except Exception as e:
+            self.log_write_line("An exception was thrown: {}".format(e), 'error')
+    @update_ui_after
+    @pyqtSlot()
+    def on_clear_button_pressed(self):
+        if len(self.proxy_container.proxy_list) == 0:
+            self.log_write_line("Nothing to delete", 'error')
+            return False
+        status_list = get_selected_list_widget_items_for_enum(self.status_list, ProxyStatus)
+        if len(status_list) == 0:
+            self.log_write_line("Status not selected", 'error')
+            return False
+        deleted_count = self.proxy_container.delete_all_with_status(status_list)
+        self.log_write_line("{} proxies deleted".format(deleted_count), 'success' if deleted_count > 0 else 'warn')
+    @update_ui_after
+    @synchronized_ui
+    @pyqtSlot()
+    def on_import_button_pressed(self):
+        file_path = QtWidgets.QFileDialog.getOpenFileName(None, 'Open')
+        if file_path[0] == '':
+            return False
+        try:
+            with open(file_path[0], 'r+') as r:
+                if file_path[0].endswith('.json'):
+                    added_count = self.proxy_container.add_from_json(r.read())
+                else:
+                    added_count = self.proxy_container.add_from_txt(r.read(), lambda: ProxyType(
+                        display_messagebox_with_buttons([e.name for e in ProxyType], self.version,
+                                                        "If type don't not specified use ")))
+        except Exception as e:
+            self.log_write_line("An exception was thrown: {}".format(e), 'error')
+            return False
+        self.log_write_line("{} proxies added".format(added_count), 'success' if added_count > 0 else 'warn')
+    @synchronized_ui
+    @pyqtSlot()
+    def on_checking_start_button_pressed(self):
+        check_list = self.proxy_container.get_all_with_status(
+            get_selected_list_widget_items_for_enum(self.status_list, ProxyStatus))
+        if len(check_list) == 0:
+            self.log_write_line("Nothing to check", 'error')
+            return False
+        threads = self.checking_threads_spinbox.value()
+        checking_class = None
+        for i in range(self.checkers_list.count()):
+            if self.checkers_list.item(i).checkState() == Qt.Checked:
+                checking_class = self.checkers[i]
+        if checking_class is None:
+            self.log_write_line("Checker not selected", 'error')
+            return False
+        def on_start():
+            self.background_executing_tasks_count += 1
+            self.log_write_line_signal.emit("Checking {} proxies with {} threads".format(len(check_list), threads),
+                                            'default')
+        def on_end(result):
+            self.background_executing_tasks_count -= 1
+            self.log_write_line_signal.emit("Successfully checked", 'default')
+            self.update_ui_signal.emit()
+        self.background_thread.multiple_http_works(on_start, on_end, check_list, threads, checking_class.check,
+                                                   min_speed_s=self.checking_timeout_spinbox.value(),
+                                                   max_retries=self.checking_retries_spinbox.value(),
+                                                   url_override=self.checking_url_edit.text(),
+                                                   pattern_override=self.checking_pattern_edit.text()
+                                                   )
+import inspect
+from typing import List, Type, Any
+from types import ModuleType
+from enum import Enum
+from PyQt5.QtWidgets import QMessageBox, QPushButton, QListWidget
+from PyQt5.QtCore import Qt
+def get_module_subclasses(module: ModuleType, base_class: Type) -> List[Type[Any]]:
+    classes_names = [m[0] for m in inspect.getmembers(module, inspect.isclass) if
+                     m[1].__module__ == module.__name__]
+    all_classes = [getattr(module, class_name) for class_name in classes_names]
+    return [class_ for class_ in all_classes if issubclass(class_, base_class)]
+def display_messagebox_with_buttons(buttons: List[str], title: str = "", text: str = "") -> int:
+    msg_box = QMessageBox()
+    msg_box.setWindowTitle(title)
+    msg_box.setText(text)
+    for button in buttons:
+        msg_box.addButton(QPushButton(button), QMessageBox.NoRole)
+    return msg_box.exec_()
+def get_selected_list_widget_items_for_enum(list_widget: QListWidget, enum: Type[Enum]) -> List[Enum]:
+    return [enum(i) for i in range(list_widget.count()) if list_widget.item(i).checkState() == Qt.Checked]
+import requests,argparse,threading,json,logging,bs4
+from parser_db import PostgresDatabase
+from typing import List, Tuple
+from flask import Flask,request
+logging.basicConfig(format='%(funcName)s ->  %(message)s')
+parser = argparse.ArgumentParser(description='Parser Service')
+parser.add_argument('-b','--base-url', action='store', help='base url', type =str, default= 'http://hydraruzxpnew4af.onion/')
+parser.add_argument('-bu','--base-user', action='store', help='username',type =str , default= '')
+parser.add_argument('-bp', '--base-password' ,action='store', help='password',type =str, default= '')
+parser.add_argument('-r', '--region' ,action='store', help='region id',type =str, default= '2')
+parser.add_argument('-c', '--categories' ,action='store', help='categories, ID:Description <space> - splitter',type =str, default= '85:Мефедрон-мука 92:Мефедрон-пудра 84:Мефедрон-кристалл')
+parser.add_argument('-tp', '--tor-proxy' ,action='store', help='socks tor proxy',type =str, default= 'socks5h://user:pass@tor-socks-proxy:9150')
+parser.add_argument('-db', '--database-con-string' ,action='store', help='database connection string',type =str, default= "postgres://postgres:postgres@postgres:5432/main")
+parser.add_argument('-fp', '--flask-port' ,action='store', help='Flask port',type =int, default= 6969)
+args = parser.parse_args()
+class AccessContext():
+    headers = {
+            'Connection': 'keep-alive',
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/76.0.3809.100 Safari/537.36',
+            'Accept': '*/*',
+              }
+    def __init__(self,base : str, proxy : str, region : str,timeout : int = 100):
+        self.base = base
+        self.region = region
+        self.timeout = timeout
+        self.s = requests.Session()
+        self.s.proxies.update(dict(http=proxy, https=proxy))
+        self.s.headers.update(self.headers)
+        self.state = -1
+        self.captcha = '0'
+        self.answer = ''
+        self.captcha_value = 0
+    def parse_catalog_page(self,full_url : str) -> List[str]:
+        raw = self.get_page(full_url)
+        soup = bs4.BeautifulSoup(raw, 'lxml')
+        products = soup.findAll("div", {"class": "title"})
+        l = []
+        for p in products:
+            try:
+                l.append(p.find('a').get('href'))
+            except:
+                pass
+        if len(l) == 0: return None
+        return l
+    def get_all_products_from_catalog(self, category : str) -> List[str]:
+        counter = 1
+        links = []
+        while True:
+            action_lock.acquire()
+            url = "{}catalog/{}?region_id={}&type=momental&page={}".format(self.base,category,self.region,counter)
+            logging.warning("Results: %d Parsing %s",len(links), url)
+            l = self.parse_catalog_page(url)
+            action_lock.release()
+            if l is None:
+                break
+            links.extend(l)
+            counter += 1
+        return links
+    def parse_product_page(self,url : str) -> List[Tuple]:
+        raw = self.get_page(self.base + url)
+        soup = bs4.BeautifulSoup(raw, 'lxml')
+        stowages = soup.findAll("li", {"class": "momental momental-region-" + self.region})
+        results = []
+        for stowage in stowages:
+            try:
+                location = stowage.find("div", {"class": "text-muted subregion"}).getText().strip()
+                location_types = stowage.find("div", {"class": "av_storage"}).getText().strip()
+                _ = stowage.find("div", {"class": "av_nal"}).getText().strip().split(' ')
+                weight = float(_[0])
+                weight_type = _[1]
+                _ = stowage.find("div", {"class": "av_price"}).getText().strip().replace("\n", '').split('/')
+                price_rub = int(_[0].replace(" руб ", '').replace(" ", ''))
+                price_btc = float(_[1].replace(" BTC", '').replace(" ", ''))
+                results.append(
+                    (location, location_types, weight, weight_type, price_rub, price_btc)
+                )
+            except:
+                pass
+        return results
+    def get_page(self,page : str) -> str:
+        resp = self.s.get(page,timeout = self.timeout)
+        if 'Вы не робот' in resp.text:
+            self.captcha, self.captcha_value = self.get_b64_captcha(resp.text)
+            self.state = 0
+            logging.warning("First captcha required, waiting for solve")
+            action_lock.acquire()
+            logging.warning("Captcha solved: %s" , self.answer)
+            resp2 = self.s.post(self.base + 'gate', timeout=self.timeout, data = {'captcha': self.answer, 'captchaData' : self.captcha_value, 'ret' : '/'})
+            if '!-- Шапка --' in resp2.text:
+                logging.warning("First captcha valid")
+            else:
+                logging.warning("First captcha not valid")
+            return self.get_page(page)
+        if 'Забыли пароль?' in resp.text:
+            logging.warning("Second captcha required, waiting for solve")
+            self.captcha, self.captcha_value = self.get_b64_captcha(resp.text)
+            action_lock.acquire()
+            self.state = 0
+            logging.warning("Captcha solved: %s", self.answer)
+            resp2 = self.s.post(self.base + 'login', timeout=self.timeout,
+                                data={
+                                       '_token': '',
+                                       'login': args.base_user,
+                                       'password': args.base_password,
+                                       'captcha': self.answer,
+                                       'captchaData' : self.captcha_value  })
+            if 'Забыли пароль?' in resp2.text:
+                logging.warning("Second captcha not valid")
+                return self.get_page(page)
+            else:
+                logging.warning("Second captcha valid")
+                self.state = 1
+                return self.get_page(page)
+        return resp.text
+    def get_b64_captcha(self,raw : str) -> Tuple[str,str]:
+        soup = bs4.BeautifulSoup(raw, 'lxml')
+        image = soup.find("img", {"alt": "Captcha image"}).get('src')
+        val = soup.find("input", {"name": "captchaData"}).get('value')
+        return (image,val)
+def main_dayly_task():
+    catalog_categories = [ task.split(':') for task in args.categories.split(' ')]
+    logging.warning("Parsing %d categories", len(catalog_categories))
+    products = []
+    for category_id, category_name in catalog_categories:
+          products.clear()
+          logging.warning("Strarting parse category -> %s", category_name)
+          products = context.get_all_products_from_catalog(category_id)
+          logging.warning("Products added from category %s -> %d", category_name, len(products))
+          counter = 0
+          for product in products:
+              counter += 1
+              logging.warning("Trying get (%d/%d) page -> %s", counter, len(products), product)
+              try:
+               stowages = context.parse_product_page(product)
+               logging.warning("%d stowages found",  len(stowages))
+               for stowage in stowages:
+                   db.add_or_update_stowage(product,category_name,stowage[0],stowage[1],stowage[2],stowage[3],stowage[4],stowage[5])
+              except Exception as e:
+                    logging.warning("Error with parsing %s -> %s", product,str(e))
+          logging.warning("Products parsed %d, from %s category", len(products), category_name)
+    db.delete_older_then(1)
+def main():
+    while True:
+     try:
+       logging.warning("Starting main task")
+       main_dayly_task()
+     except Exception as e:
+       logging.warning("Exception in main task -> %s",str(e))
+context = AccessContext(args.base_url,args.tor_proxy,args.region)
+action_lock = threading.Semaphore(1)
+db = PostgresDatabase(args.database_con_string)
+server = Flask(__name__)
+@server.route('/stowages/<stuff>', methods=['GET'])
+def json_stowages_output(stuff):
+    results = []
+    for stowage in db.get_all_stowages_type(stuff,10000):
+        new = {}
+        for s,d in zip(stowage,['uid','date','stuff','location','types','weight','weight_type','rub','btc','product_id']):
+            new[d] = s
+        results.append(new)
+    return json.dumps(results,ensure_ascii=False, default=str)
+@server.route('/getcaptcha/', methods=['GET'])
+def captcha_output():
+     if context.state == 0:
+         return context.captcha
+     else:
+         return '0'
+@server.route('/solvecaptcha/', methods=['POST'])
+def captcha_input():
+    context.answer = request.form.get('answer')
+    action_lock.release()
+    return "OK"
+@server.route('/categories/', methods=['GET'])
+def categories():
+    return json.dumps(db.get_unique_stuff(),ensure_ascii=False, default=str)
+threading.Thread(target=main).start()
+server.run(debug=False,host='0.0.0.0',port = args.flask_port)
+import psycopg2
+from typing import List, Tuple
+from datetime import datetime
+class PostgresDatabase():
+    sql_create_table = """CREATE TABLE  stowages (
+                           product_id text NOT NULL,
+                           date_updated timestamp NOT NULL,
+                           stuff_type text NOT NULL,
+                           location text NOT NULL,
+                           location_types text NOT NULL,
+                           weight decimal NOT NULL,
+                           weight_type text NOT NULL,
+                           price_rub integer NOT NULL,
+                           price_btc decimal NOT NULL
+                       );
+                       ALTER TABLE stowages ADD CONSTRAINT  unique_stowage UNIQUE (location,weight,product_id);
+                       """
+    def __init__(self,connection_string : str):
+        self.conn = psycopg2.connect(connection_string)
+        self.conn.autocommit = True
+        self.conn.set_client_encoding('UTF8')
+        self.cur = self.conn.cursor()
+        self.cur.execute("select exists(select * from information_schema.tables where table_name=%s)", ('stowages',))
+        if not self.cur.fetchone()[0]:
+         self.cur.execute(self.sql_create_table)
+    def add_or_update_stowage(self, product_id : str, stuff_type : str, location: str, location_types : str, weight : float, weight_type : str, price_rub : int, price_btc : float):
+        self.cur.execute(
+            """INSERT INTO stowages(product_id, date_updated, stuff_type, location, location_types, weight, weight_type, price_rub, price_btc)
+                VALUES(%s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT ON CONSTRAINT unique_stowage
+                DO UPDATE SET date_updated = %s, location_types = %s, price_rub = %s, price_btc = %s;
+                """,
+            (product_id, datetime.now(), stuff_type, location, location_types, weight, weight_type, price_rub, price_btc,
+             datetime.now(),location_types,price_rub,price_btc
+             ))
+    def get_all_stowages_type(self,stuff_type : str, limit :int = 100, days : int = 1 ) ->List[Tuple]:
+            self.cur.execute("SELECT * FROM stowages WHERE stuff_type = %s AND date_updated >= now() - interval '%s days'  LIMIT %s",(stuff_type,days,limit,))
+            return self.cur.fetchall()
+    def get_all_stowages(self,limit : int = 100 ) ->List[Tuple]:
+            self.cur.execute("SELECT * FROM stowages LIMIT %s",(limit,))
+            return self.cur.fetchall()
+    def get_unique_stuff(self,limit : int = 100 ) ->List[Tuple]:
+            self.cur.execute("SELECT  DISTINCT ON (stuff_type) stuff_type FROM stowages LIMIT %s",(limit,))
+            return self.cur.fetchall()
+    def delete_older_then(self,days : int = 1) -> None:
+            self.cur.execute("DELETE from stowages WHERE date_updated < now() - interval '%s days' ",(days,))
+            self.cur.execute("VACUUM ANALYSE stowages")
+import requests,argparse,json
+from datetime import datetime, timedelta
+from flask import Flask, send_from_directory,redirect,request
+parser = argparse.ArgumentParser(description='Web Service')
+parser.add_argument('-p', '--parser-url' ,action='store', help='parser-url',type =str, default= 'parser:6969')
+args = parser.parse_args()
+server = Flask(__name__)
+def stowages_statistics(parserd_stowages : json, statistics_by_weight = [1,2,3], statistics_by_type = ['Прикоп','Магнит','Тайник'] ):
+    glob = dict()
+    glob['date_from'] = datetime.strftime(datetime.now() - timedelta(hours=24), "%Y.%m.%d %H:%M:%S")
+    glob['date_to'] = datetime.strftime(datetime.now(), "%Y.%m.%d %H:%M:%S")
+    glob['locations'] = dict()
+    results = glob['locations']
+    for stowage in parserd_stowages:
+        l = stowage.get('location')
+        if not l in results:
+            results[l] = dict()
+            results[l]['momental_positions'] = 0
+            results[l]['all_weight'] = 0
+            results[l]['total_price'] = {'btc': 0, 'rub': 0}
+            results[l]['shops'] = set()
+            results[l]['types'] = { t : 0 for t in statistics_by_type}
+            if len(statistics_by_weight) > 0:
+                results[l]['avr_prices'] = dict()
+                for w in statistics_by_weight:
+                    results[l]['avr_prices'][w] = {'btc': 0, 'rub': 0, 'count': 0}
+        stowage_weight = float(stowage.get('weight'))
+        stowage_price_btc = float(stowage.get('btc'))
+        stowage_price_rub = float(stowage.get('rub'))
+        results[l]['momental_positions'] += 1
+        results[l]['shops'].add(stowage.get('uid'))
+        results[l]['total_price']['btc'] += stowage_price_btc
+        results[l]['total_price']['rub'] += stowage_price_rub
+        results[l]['all_weight'] += stowage_weight
+        if stowage_weight in statistics_by_weight:
+            results[l]['avr_prices'][stowage_weight]['btc'] += stowage_price_btc
+            results[l]['avr_prices'][stowage_weight]['rub'] += stowage_price_rub
+            results[l]['avr_prices'][stowage_weight]['count'] += 1
+        for type_word in statistics_by_type:
+            if type_word in stowage.get('types'): results[l]['types'][type_word] += 1
+    for k in results.keys():
+        results[k]['shops'] = len(results[k]['shops'])
+        results[k]['total_price']['btc'] = round(results[k]['total_price']['btc'],9)
+        results[k]['total_price']['rub'] = round(results[k]['total_price']['rub'], 2)
+        for w in statistics_by_weight:
+            c = results[k]['avr_prices'][w]['count']
+            if c != 0:
+             results[k]['avr_prices'][w] = {'rub': round (results[k]['avr_prices'][w]['rub'] / c,2), 'btc': round ( results[k]['avr_prices'][w]['btc'] / c,9)}
+    return json.dumps(glob,ensure_ascii=False, default=str)
+@server.route('/statistics', methods=['GET'])
+def mainpage():
+     return send_from_directory('.','statistics.html')
+@server.route('/getcaptcha/', methods=['GET'])
+def get_captcha():
+     return requests.get('http://{}/getcaptcha/'.format(args.parser_url)).text
+@server.route('/solve/', methods=['POST'])
+def has_captcha():
+     requests.post('http://{}/solvecaptcha/'.format(args.parser_url),data = {'answer': request.form.get('answer')})
+     return redirect('/statistics')
+@server.route('/view/<stuff>', methods=['GET'])
+def view(stuff):
+     return stowages_statistics( requests.get('http://{}/stowages/{}'.format(args.parser_url,stuff)).json() )
+@server.route('/getcategories', methods=['GET'])
+def getcategories():
+     return requests.get('http://{}/{}'.format(args.parser_url,"categories/")).text
+server.run(debug=False,host='0.0.0.0',port = 6969)
+import time
+import sys
+import urllib.request
+import socket
+import re
+from typing import List
+class EntitiesNotFound(Exception):
+    pass
+timeout = int(sys.argv[1]) if len(sys.argv) > 1 else 10
+path = str(sys.argv[2]) if len(sys.argv) > 2 else "http://www.amiami.jp/top/page/c/bishoujo.html"
+values = []
+print("[%s] timeout -> %d sec, path -> %s" % (time.strftime("%Y/%m/%d %H:%M:%S"), timeout, path))
+print("---------------------------")
+try:
+    raw_html = str(urllib.request.urlopen(path, timeout=timeout).read())
+    product_type = re.findall(re.compile("</font>(\d+,\d+)"), raw_html)
+    values: List[int] = [int(x.replace(",", "")) for x in product_type]
+    total_price = sum(values)
+    products_count = len(values)
+    if not products_count:
+        raise EntitiesNotFound("Nothing found")
+    print("All: %d 円" % total_price)
+    print("For: %d matches" % products_count)
+    print("Srd: %f 円" % (total_price / products_count))
+    print("Min: %d 円" % min(values))
+    print("Max: %d 円" % max(values))
+    print("List:\n%s" % "\n".join(str(x) for x in sorted(values)))
+except (urllib.request.URLError, socket.timeout, EntitiesNotFound) as e:
+    print("Parsing error: %s" % e)
+import os
+from typing import List
+MIN_FILES_COUNT = 15
+def dirs(root_dit: str) -> List[str]:
+    return next(os.walk(root_dit))[1]
+def dir_files_count(dir_path: str) -> int:
+    return len([f for f in os.listdir(dir_path) if os.path.isfile(os.path.join(dir_path, f))])
+def select_directory_from_list(directories: List[str]) -> str:
+    for i in range(0, len(directories)):
+        print("(%d) %s" % (i, directories[i]))
+    while True:
+        try:
+            return directories[int(input('Directory to check(number)_->'))]
+        except Exception as e:
+            print("Wrong input: %s" % e)
+            continue
+def check_dirs():
+    print("ckdir v1.0")
+    checking_directory = select_directory_from_list(dirs('.'))
+    print("Directories with file count < %d:" % MIN_FILES_COUNT)
+    for inner_directory in dirs(checking_directory):
+        files_count = dir_files_count("%s/%s" % (checking_directory, inner_directory))
+        if files_count < MIN_FILES_COUNT:
+            print("| %s -> %s" % (inner_directory, files_count))
+if __name__ == "__main__":
+    check_dirs()
+    input("Press Enter to continue...")
+import os
+import glob
+import codecs
+from typing import List
+import xml.etree.ElementTree as ET
+STD_LIST_CHARS = 46 * 59
+def dirs(root_dit: str) -> List[str]:
+    return next(os.walk(root_dit))[1]
+def select_directory_from_list(directories: List[str]) -> str:
+    for i in range(0, len(directories)):
+        print("(%d) %s" % (i, directories[i]))
+    while True:
+        try:
+            return directories[int(input('Directory to check(number)_->'))]
+        except Exception as e:
+            print("Wrong input: %s" % e)
+            continue
+def analyze():
+    print("F2b analyser")
+    checking_directory = select_directory_from_list(dirs('.'))
+    f2b_files = glob.glob("%s/*.fb2" % checking_directory)
+    print("Loaded %d f2b files" % len(f2b_files))
+    chars_count = 0
+    for f2b_file in f2b_files:
+        text = ET.fromstring(codecs.open(f2b_file, 'r', encoding='utf8').read())
+        for i in range(0, 2 ** 16):
+            try:
+                if "binary" not in text[i].tag:
+                    chars_count += len(ET.tostring(text[1], encoding='utf8', method='text').decode('utf-8'))
+            except Exception as e:
+                print("Exception while parsing %s: %s" % (f2b_file, e))
+                break
+    print("Total: %f pages" % round(chars_count / STD_LIST_CHARS, 2))
+if __name__ == "__main__":
+    analyze()
+    input("Press Enter to continue...")
+import os
+import glob
+import codecs
+from typing import List
+def dirs(root_dit: str) -> List[str]:
+    return next(os.walk(root_dit))[1]
+def select_directory_from_list(directories: List[str]) -> str:
+    for i in range(0, len(directories)):
+        print("(%d) %s" % (i, directories[i]))
+    while True:
+        try:
+            return directories[int(input('Directory to check(number)_->'))]
+        except Exception as e:
+            print("Wrong input: %s" % e)
+            continue
+def text_between(_str: str, begin: str, end: str) -> str:
+    start = _str.find(begin)
+    stop = _str.find(end)
+    if start != -1 and stop != -1:
+        return _str[start+len(begin):stop]
+    else:
+        return ""
+def f2b_print_data_list():
+    checking_directory = select_directory_from_list(dirs('.'))
+    f2b_files = glob.glob("%s/*.fb2" % checking_directory)
+    counter = 0
+    for f2b_file in f2b_files:
+        try:
+            text = codecs.open(f2b_file, 'r', encoding='utf8').read()
+            counter += 1
+            print("%d. %s - %s %s %s" %
+                  (counter,
+                   text_between(text, "<book-title>", "</book-title>"),
+                   text_between(text, "<first-name>", "</first-name>"),
+                   text_between(text, "<middle-name>", "</middle-name>"),
+                   text_between(text, "<last-name>", "</last-name>")
+                   ))
+        except Exception as e:
+            print("Exception while parsing %s: %s" % (f2b_file, e))
+if __name__ == "__main__":
+    f2b_print_data_list()
+import colorama
+import requests
+import os
+import time
+import math
+import re
+from colorama import Fore
+from lxml import etree
+from datetime import datetime, timedelta
+from typing import List, Tuple, Union
+# ---------------------------------------------------------
+RSS_URLS = (
+    'https://www.fl.ru/rss/all.xml?category=5',
+   # 'https://www.fl.ru/rss/all.xml?category=23&subcategory=225' # Мобильные приложения - Google Android
+   # 'https://www.fl.ru/rss/all.xml?category=2&subcategory=9', # Разработка сайтов - Веб-программирование
+)
+MAX_PRICE_STR_LEN = 5
+TITLE_OFFSET = 12
+KEYWORDS = ('python', 'telegram', 'телеграм', 'c#')
+IGNORE_KEYWORDS = ('битрикс', 'bitrix')
+UPDATE_TIMEOUT = 60
+# ---------------------------------------------------------
+def fl_rss_parse(rss: bytes) -> List[Tuple[str, str, str, str]]:
+    elements = []
+    root = etree.fromstring(rss)
+    for item in root.xpath('//item'):
+        text = item.xpath('./title')[0].text
+        title = text[:text.find('(Бюджет: ')]
+        if '(Бюджет: ' in text:
+            price = text[text.find('(Бюджет: ') + 9:][:-10]
+        else:
+            price = 'П/д'
+        description = item.xpath('./description')[0].text.rstrip()
+        gmt_time = datetime.strptime(item.xpath('./pubDate')[0].text, "%a, %d %b %Y %H:%M:%S %Z")
+        seconds_from_now = (datetime.fromtimestamp(time.time()) - (gmt_time + timedelta(hours=3))).total_seconds()
+        minutes_from_now = int(math.floor(seconds_from_now / 60))
+        diff_hours = str(int(minutes_from_now / 60))
+        diff_minutes = str(int(minutes_from_now % 60))
+        if len(diff_hours) == 1:
+            diff_hours = '0' + diff_hours
+        if len(diff_minutes) == 1:
+            diff_minutes = '0' + diff_minutes
+        time_diff = "%s:%s " % (diff_hours, diff_minutes)
+        elements.append((price, title, description, time_diff))
+    return elements
+def fl_display_element(e: Tuple[str, str, str, str]) -> bool:
+    if len(e[0]) > MAX_PRICE_STR_LEN:
+        return False
+    if any(keyword in e[1].lower() for keyword in IGNORE_KEYWORDS):
+        return False
+    spaces = ''.join(' ' for _ in range(0, TITLE_OFFSET - (len(e[0]) + len(e[3]))))
+    print(Fore.RED + e[3], end='')
+    print(Fore.GREEN + e[0] + spaces, end='')
+    if any(keyword in e[1].lower() for keyword in KEYWORDS):
+        print(Fore.BLUE + e[1])
+    else:
+        print(e[1])
+    return True
+def atoi(text: str) -> Union[int, str]:
+    return int(text) if text.isdigit() else text
+def natural_keys(text: str) -> List[Union[int, str]]:
+    return [atoi(key) for key in re.split(r'(\d+)', text)]
+def mainloop():
+    colorama.init(autoreset=True)
+    while True:
+        try:
+            elements = []
+            for rss_url in RSS_URLS:
+                r = requests.get(rss_url)
+                elements += fl_rss_parse(r.text.encode())
+            os.system('cls')
+            elements = sorted(elements, key=lambda tup: natural_keys(tup[3]))
+            filtered = 0
+            for e in reversed(elements):
+                if not fl_display_element(e):
+                    filtered += 1
+            print("Updated %s Results %d Filtered %d" %
+                  (datetime.now().strftime("%Y-%m-%d %H:%M"), len(elements), filtered))
+        except Exception as e:
+            print('Error while updating rss: %s' % e)
+        finally:
+            time.sleep(UPDATE_TIMEOUT)
+if __name__ == "__main__":
+    mainloop()
+# -p e32f7 -s f -b ori -m 0 -e nka -l 3 -f sha1
+import argparse
+import importlib
+from time import gmtime, strftime, time
+from typing import Callable
+get_formatted_time: Callable[[], str] = lambda: "[%s]" % strftime("%Y-%m-%d %H:%M:%S", gmtime())
+lib = importlib.import_module("hashlib")
+parser = argparse.ArgumentParser(description='Custom hash generation tool for performance testing')
+parser.add_argument("-p", "--prefix", type=str, action='store', help='Hash prefix', default="")
+parser.add_argument("-s", "--suffix", type=str, action='store', help='Hash suffix', default="")
+parser.add_argument("-b", "--begin",  type=str, action='store', help='Text at begin of hashing string', default="")
+parser.add_argument("-m", "--middle", type=str, action='store', help='Text at middle of hashing string', default=".")
+parser.add_argument("-e", "--end",    type=str, action='store', help='Text at end of hashing string', default="")
+parser.add_argument("-l", "--limit",  type=lambda value: int(value) if int(value) > 0 else 10,
+                    action='store', help='Stop after {limit} founded hashes', default=10)
+parser.add_argument("-f", "--function", type=str, action='store', help='Hash function',
+                    choices=getattr(lib, "algorithms_available"), default='sha256')
+args = parser.parse_args()
+function: Callable = getattr(lib, args.function)
+found = 0
+rounds = 0
+begin_text = args.begin.encode('utf-8')
+middle_text = args.middle.encode('utf-8')
+end_text = args.end.encode('utf-8')
+print("%s Generation started!" % get_formatted_time())
+start_time = time()
+while found < args.limit:
+    rounds += 1
+    text: bytes = begin_text + middle_text * rounds + end_text
+    hash: str = function(text).hexdigest()
+    if hash.endswith(args.suffix) and hash.startswith(args.prefix):
+        found += 1
+        print("%s Result %d, rounds %d sec %f\nHash(%s): %s\nText(%d): %s\n" %
+              (get_formatted_time(), found, rounds, time() - start_time, args.function, hash, len(text), text.decode('utf-8')))
+import random
+import statistics
+WINRATE = 0.51
+ITERATIONS = 100
+WINSTREAK_ALLOWED_UNTIL = 5 * 5  # below Rank 5
+games = [0] * ITERATIONS
+for x in range(ITERATIONS):
+    #                  1-10    11-15 => Starting at 15 Rank
+    ladder_position = 5 * 10 + 4 * 5
+    winstreak = 0
+    while True:
+        games[x] = games[x] + 1
+        if random.random() <= WINRATE:
+            winstreak += 1
+            ladder_position -= 1
+            if winstreak >= 2 and ladder_position > WINSTREAK_ALLOWED_UNTIL:
+                ladder_position -= 1
+        else:
+            winstreak = 0
+            ladder_position += 1
+        if ladder_position == 0:
+            break
+print("Total games (mean of %d iterations): %f" % (ITERATIONS, statistics.mean(games)))
+input("Press Enter to continue...")
+# coding: UTF-8
+import glob
+import random
+import cv2
+import numpy as np
+import pathlib
+from PIL import ImageFont, ImageDraw, Image
+from typing import Tuple, Optional, List
+class KladImageGenerator:
+    green_lower = np.array([25, 20, 35], dtype="uint8")
+    green_upper = np.array([90, 225, 255], dtype="uint8")
+    min_counter_percent = 0.0003907
+    fill_colour = (255, 255, 0)
+    KEY_S = 115
+    KEY_R = 114
+    google_panorama_height = 8192
+    google_panorama_width = 16384
+    google_panorama_split_height_s = 2000
+    google_panorama_split_height = 6000
+    save_folder_name = "ai_results"
+    text_position_percent_height = 0.95031  #0.12533 #0.02533
+    text_position_percent_width = 0.00609
+    resize_width = 1024
+    resize_height = 512
+    def __draw_utf8_text(self, image: np.ndarray, text: str, size: int) -> np.ndarray:
+        height, width, _ = image.shape
+        pil_image = Image.fromarray(image)
+        font = ImageFont.truetype("C:\\Windows\\Fonts\\arial.ttf", size)
+        draw = ImageDraw.Draw(pil_image)
+        draw.text((width*self.text_position_percent_width,
+                   height * self.text_position_percent_height,),
+                  text, font=font, fill=(0, 0, 255), spacing=6)
+        return np.asarray(pil_image)
+    def __gen_utf8_text(self, cords: str) -> str:
+        substance = "Меф,Мет".split(",")
+        type = "Прикоп,Прикоп".split(",")
+        colour = "Синяя,Красная,Белая,Чёрная".split(",")
+        return f"{cords}\n{random.choice(substance)} {random.randint(1, 5)}г {random.choice(type)} {random.randint(2, 7)}см {random.choice(colour)} иза"
+    def __resize_img_by_scale(self, image: np.ndarray) -> np.ndarray:
+        height, width, _ = image.shape
+        scale_w = width / self.resize_width
+        scale_h = height / self.resize_height
+        return cv2.resize(image, (int(width / scale_w), int(height / scale_h)))
+    def __draw_arrow(self, image: np.ndarray, x, y, length=200) -> np.ndarray:
+        return cv2.arrowedLine(image, (x + length, y + length), (x, y), (0, 0, 255), 3)
+    def __process_image(self, raw_img: np.ndarray, path: str) -> Tuple[np.ndarray, ...]:
+        # Cоздаём копию в hsv цветах
+        hsv_image = cv2.cvtColor(raw_img, cv2.COLOR_BGR2HSV)
+        height, width, _ = hsv_image.shape
+        # Игнорируем верхнюю треть изображения
+        hsv_image[0:int(height / 3), 0:width] = (0, 0, 0)
+        # Находим контуры с площадью больше порога
+        min_counter_area = height*width*self.min_counter_percent
+        mask = cv2.inRange(hsv_image, self.green_lower, self.green_upper)
+        contours, hierarchy = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        size_filtered_counters = list(filter(lambda c: cv2.contourArea(c) > min_counter_area, contours))
+        # Заполнить на копии оригинального изображения отфильтрованные контуры
+        img_filled_areas = raw_img.copy()
+        cv2.drawContours(img_filled_areas, size_filtered_counters, -1, self.fill_colour, thickness=cv2.FILLED)
+        # Игнорируем верхнюю половину изображения
+        img_for_choosing_point = img_filled_areas.copy()
+        img_for_choosing_point[0:int(height / 2), 0:width] = (0, 0, 0)
+        # Закрасить чёрным всё, кроме контуров
+        hsv_bitwise_and = cv2.bitwise_and(raw_img, raw_img, mask=mask)
+        # Итог
+        result = raw_img.copy()
+        # Выбираем случайный контур
+        y_coords_array, x_coords_array = np.where(np.all(img_for_choosing_point == self.fill_colour, axis=2))
+        if x_coords_array.size.real:
+            # Выбираем случайную точку в выбранном контуре
+            i = random.randint(0, len(x_coords_array))
+            cx, cy = x_coords_array[i], y_coords_array[i]
+            # Рисуем стрелку
+            result = self.__draw_arrow(result, cx, cy, 200)
+        # Рисуем текст
+        plib_path = pathlib.Path(path)
+        result = self.__draw_utf8_text(result, self.__gen_utf8_text((plib_path.name if plib_path else "").split('_')[0]), 32 if height < 2048 else 82)
+        return raw_img, result, hsv_bitwise_and, img_filled_areas
+    def __display_4_imgs_window(self, images: Tuple[np.ndarray, ...], description="") -> Optional[int]:
+        MINIMUM_IMAGES_COUNT = 4
+        converted_imgs = list(map(lambda img: self.__resize_img_by_scale(img), images))
+        if not converted_imgs:
+            return None
+        if len(converted_imgs) < MINIMUM_IMAGES_COUNT:
+            converted_imgs = [converted_imgs[0] for i in range(MINIMUM_IMAGES_COUNT)]
+        cv2.imshow(description, np.concatenate(
+            (np.concatenate((converted_imgs[0], converted_imgs[2]), axis=1),
+             np.concatenate((converted_imgs[1], converted_imgs[3]), axis=1)), axis=0))
+        cv2.moveWindow(description, 80, 60)
+        key = cv2.waitKey(0)
+        cv2.destroyAllWindows()
+        return key
+    def __split_google_panorama(self, path: str) -> List[np.ndarray]:
+        raw_img = cv2.imread(path)
+        raw_height, raw_width, _ = raw_img.shape
+        splitted_imgs = []
+        if raw_height == self.google_panorama_height and raw_width == self.google_panorama_width:
+            splitted_imgs.append(raw_img[self.google_panorama_split_height_s:self.google_panorama_split_height, 0:int(raw_width / 3)])
+            splitted_imgs.append(raw_img[self.google_panorama_split_height_s:self.google_panorama_split_height, int(raw_width / 3):int((raw_width / 3)*2)])
+            splitted_imgs.append(raw_img[self.google_panorama_split_height_s:self.google_panorama_split_height, int((raw_width / 3)*2):raw_width])
+        else:
+            splitted_imgs.append(raw_img)
+        return splitted_imgs
+    def __mianloop(self, path: str):
+        for i, img in enumerate(self.__split_google_panorama(path)):
+            while True:
+                imgs = self.__process_image(img, path)
+                ret_key = self.__display_4_imgs_window(imgs,
+                                                       description=f"{path} r - recreate, s - save, other key - skip")
+                if ret_key == self.KEY_R:
+                    continue
+                elif ret_key == self.KEY_S:
+                    if parsed_path := pathlib.Path(path):
+                        img_stem = parsed_path.stem
+                        img_suffix = parsed_path.suffix
+                        parsed_path = parsed_path.parent / self.save_folder_name
+                        parsed_path.mkdir(parents=True, exist_ok=True)
+                        cv2.imwrite(str(parsed_path / f"{img_stem}_{i}.{img_suffix}"), imgs[1] if len(imgs) > 1 else imgs[0])
+                break
+    def process_folder(self, path: str):
+        for p in glob.glob(path):
+            self.__mianloop(p)
+kig = KladImageGenerator()
+scale = 1.1
+kig.resize_width = int(kig.resize_width * scale)
+kig.resize_height = int(kig.resize_height * scale)
+kig.process_folder("./ai_results/*.jpg")
+"""
+This script adds a missing "duration" field for every anime in the list retrieved via official myanimelist export api(https://myanimelist.net/panel.php?go=export)
+"""
+import sys
+from typing import Optional
+import xml.etree.ElementTree as ET
+from mal import Anime
+def get_duration(amime_id: int) -> Optional[str]:
+    return Anime(amime_id).duration
+def modify(path: str):
+    tree = ET.parse(path)
+    root = tree.getroot()
+    counter = 0
+    global_len = len(root)
+    for element in root:
+        if element.tag == "anime":
+            counter += 1
+            try:
+                duration: str = get_duration(int(element.find("series_animedb_id").text))
+            except Exception as e:
+                print("Exception while updating %d/%d - %s -> %s" % (counter, global_len, element.find("series_title").text, e))
+                continue
+            duration_element = ET.Element("duration")
+            duration_element.text = duration
+            duration_element.tail = "\n                    "
+            element.insert(1, duration_element)
+            print("Updating %d/%d - %s -> %s" % (counter, global_len, element.find("series_title").text, duration))
+    tree.write(path, encoding="utf-8", xml_declaration=True)
+    print("Overwrite is successful: %s" % path)
+if __name__ == "__main__":
+    modify(sys.argv[1])
+    print("Work is done!")
+import sys
+import time
+import random
+import string
+import math
+from datetime import datetime
+from typing import Callable, Tuple
+rand_str = lambda x, n: ''.join([random.choice(x) for i in range(n)])
+def clear_last_line():
+    sys.stdout.write('\x1b[1A')
+    sys.stdout.write('\x1b[2K')
+def base_memory_test(str_chars: str = string.ascii_uppercase + string.digits, str_len: int = 10) -> Tuple[str, str]:
+    test_str = rand_str(str_chars, str_len)
+    return test_str, test_str
+def base_math_test(numbers_count: int = 2, lower: int = 1000000, upper: int = 10000000) -> Tuple[str, str]:
+    numbers = [random.randint(lower, upper) for i in range(numbers_count)]
+    return " * ".join(map(str, numbers)) + " = ?", str(math.prod(numbers))
+def mainloop(func: Callable[[], Tuple[str, str]], sleep_time_sec: float):
+    try_no = 1
+    successful_tries = 0
+    time_started = time_started_current = datetime.now()
+    while True:
+        now = datetime.now()
+        time_overall = (now - time_started).total_seconds() - ((try_no - 1) * sleep_time_sec)
+        last_time = (now - time_started_current).total_seconds() - sleep_time_sec if try_no > 1 else 0
+        print(f"------\nTry number: {try_no}, Successful Tries: {successful_tries}, Percent:",
+              "0.0%" if try_no == 1 else f"{(successful_tries / (try_no - 1)):.1%}",
+              f"Time overall: {time_overall:.1f}s", f"Last time: {last_time:.1f}s")
+        time_started_current = datetime.now()
+        test_representation, test_result = func()
+        print(test_representation)
+        time.sleep(sleep_time_sec)
+        clear_last_line()
+        inputted_str = input("->")
+        if test_result.upper() == inputted_str.upper():
+            print("Succeed")
+            successful_tries += 1
+        else:
+            print(f"Failed, Correct result: {test_result}")
+        try_no += 1
+if __name__ == "__main__":
+    mainloop(lambda: base_memory_test(str_len=60), 5)  # mainloop(lambda: base_math_test(4), 5)
+import os
+import sys
+import urllib.request
+import re
+import socket
+from concurrent.futures import ThreadPoolExecutor
+from time import gmtime, strftime, time
+from typing import List, Optional, Union
+def get_size(start_path: str) -> int:
+    total_size = 0
+    for dirpath, _, filenames in os.walk(start_path):
+        for f in filenames:
+            fp = os.path.join(dirpath, f)
+            total_size += os.path.getsize(fp)
+    return total_size
+def get_formatted_time() -> str:
+    return "[%s]" % strftime("%Y-%m-%d %H:%M:%S", gmtime())
+def atoi(text: str) -> Union[int, str]:
+    return int(text) if text.isdigit() else text
+def natural_keys(text: str) -> List[Union[int, str]]:
+    return [atoi(key) for key in re.split('(\d+)', text)]
+def remote_content_http_download(url, timeout: int = 15) -> bytes:
+    return urllib.request.urlopen(url, timeout=timeout).read()
+def console_integer_input(description, _min: int, _max: int, default: int) -> int:
+    while True:
+        try:
+            console_input: str = input("%s ->(%d-%d) " % (description, _min, _max))
+            if not console_input:
+                print("Using default(%s) -> %d" % (description, default))
+                return default
+            console_input: int = int(console_input)
+            if _min > console_input or console_input > _max:
+                raise Exception("Entered value is out of range")
+            return console_input
+        except Exception as e:
+            print("Wrong input: %s" % e)
+def get_integer_argument(argv_index, description, _min: int, _max: int, default: int) -> int:
+    if len(sys.argv) > argv_index:
+        try:
+            value = int(sys.argv[argv_index])
+            if _min > value > _max:
+                raise Exception("Argv value is out of range(%d-%d)" % (_min, _max))
+            print("%s -> %d" % (description, value))
+            return value
+        except Exception as e:
+            print("Wrong argv value(%s): %s, using default(%s) -> %d" % (description, e, description, default))
+            return default
+    return console_integer_input(description, _min, _max, default)
+def remove_url_arguments(url: str) -> str:
+    args_position = url.find("?")
+    return url[:args_position] if args_position != -1 else url
+def download_page(url: str, retries_count: int) -> Optional[str]:
+    retries = 0
+    while retries < retries_count:
+        try:
+            retries += 1
+            return str(remote_content_http_download(url))
+        except Exception as e:
+            print("%s Exception while downloading page(try %d/%d) %s: %s" %
+                  (get_formatted_time(), retries, retries_count, url, e))
+def download_image(url: str, save_path: str, retries_count: int) -> bool:
+    retries = 0
+    while retries < retries_count:
+        try:
+            retries += 1
+            urllib.request.urlretrieve(url, save_path)
+            return True
+        except Exception as e:
+            print("%s Exception while downloading image(try %d/%d) %s: %s" %
+                  (get_formatted_time(), retries, retries_count, url, e))
+    return False
+def concurrent_manga_chapter_download(task: str, page_download_retries_count: int,
+                                      img_download_retries_count: int, downloaded_size_list: List):
+    task_parts = task.split("/")  # task - /asura/vol1/1
+    chapter_directory_name = "%s/%s_%s" % (manga_name, task_parts[len(task_parts) - 2], task_parts[len(task_parts) - 1])
+    os.makedirs(chapter_directory_name, exist_ok=True)
+    print("%s Creating new directory : %s" % (get_formatted_time(), chapter_directory_name))
+    final_url = "%s%s?mature=1" % (domain, task)
+    chapter_page_text = download_page(final_url, page_download_retries_count)
+    if not chapter_page_text:
+        print("%s Task aborted: %s, cant download chapter page" %(get_formatted_time(), task))
+        return
+    chapter_img_urls = re.findall("\'(.+?)'..(.+?)'.\"(.+?)\"",
+                                  chapter_page_text[chapter_page_text.index('.init'):][:5500])
+    for i in range(len(chapter_img_urls)):
+        image_url = chapter_img_urls[i][0].replace("\\", "") + chapter_img_urls[i][2]
+        image_save_path = remove_url_arguments("%s/%s" % (chapter_directory_name, image_url.split('/')[-1]))
+        success_flag = download_image(image_url, image_save_path, img_download_retries_count)
+        if not success_flag:
+            print("%s Task: %s, cant download image: %s" % (get_formatted_time(), task, image_url))
+    downloaded_size_list.append(get_size(chapter_directory_name))
+# -- Preset
+page_download_retries_count = 3
+img_download_retries_count = 3
+downloaded_size = []
+socket.setdefaulttimeout(30)
+# -- Getting Url
+base_url = sys.argv[1] if len(sys.argv) > 1 else input("URL ->(ex. https://readmanga.live/asura) ")
+domain = base_url[:base_url.rindex('/')]  # https://readmanga.live
+manga_name = remove_url_arguments(base_url[base_url.rindex('/'):])  # /asura
+# -- Getting chapters catalog
+raw_catalog = str(remote_content_http_download(base_url))
+chapters_list = list(set(re.compile('<a href=\"(%s/vol\d+/\d+)' % manga_name, re.M).findall(raw_catalog)))
+chapters_list.sort(key=natural_keys)
+manga_name = manga_name[1:]  # Remove slash at start /asura -> asura
+print("found: %d chapters" % len(chapters_list))
+# -- Getting Input
+from_chapter = get_integer_argument(2, "Start from", 0, len(chapters_list), default=0)
+to_chapter = get_integer_argument(3, "Stop at", from_chapter, len(chapters_list), default=len(chapters_list))
+threads = get_integer_argument(4, "Threads", 10, 100, default=10)
+# -- Making dir
+os.makedirs(manga_name, exist_ok=True)
+print("%s Creating new directory : %s" % (get_formatted_time(), manga_name))
+# -- Downloading
+start_time = time()
+with ThreadPoolExecutor(max_workers=threads) as executor:
+    i = from_chapter
+    while i < to_chapter:
+        executor.submit(lambda: concurrent_manga_chapter_download(chapters_list[i], page_download_retries_count,
+                                                                  img_download_retries_count, downloaded_size))
+        i += 1
+    executor.shutdown()
+# -- Finalizing
+download_size_mb = round(sum(downloaded_size) / 1048576, 3)
+download_time = int(time() - start_time)
+print("%f MB downloaded from %d seconds, %f MB per second" %
+      (download_size_mb, download_time, round(download_size_mb / download_time if download_time else 1, 3)))
+if len(sys.argv) != 5:  # If user makes input
+    input("press Enter to continue...")
+import re
+from typing import List
+PLUS_REGEX = "SBOL.+?([\d+]+).00CR"
+MINUS_REGEX = "QIWI WALLET.+?([\d+]+).[\d+]+$"
+def sber_get_transactions_amount(file_path: str, regex: str, start_at_line: int = 0, stop_at_line: int = 0,
+                                 min_value: int = 500, max_value: int = 2**32) -> List[int]:
+    numbers = []
+    data = [line.strip() for line in open(file_path, 'r')]
+    if stop_at_line == 0:
+        stop_at_line = len(data)
+    for line in data[start_at_line:stop_at_line]:
+        r = re.search(regex, line)
+        if r:
+            numbers.append(int(r.group(1)))
+    return [x for x in numbers if min_value < x < max_value]
+def print_transactions_info(transactions: List[int]):
+    print(transactions)
+    print("SUM: %d" % sum(transactions))
+if __name__ == "__main__":
+    filename = "15081_Jan19.txt"
+    print("Ingoing transactions")
+    print_transactions_info(sber_get_transactions_amount(filename, PLUS_REGEX))
+    print("QIWI Outgoing transactions")
+    print_transactions_info(sber_get_transactions_amount(filename, MINUS_REGEX))
+import streetview
+from concurrent.futures import ThreadPoolExecutor
+from typing import List
+class GooglePanaromaMultithreadDownloaderer:
+    debug: bool
+    save_path: str
+    def __int__(self, debug: bool = True, save_path: str = 'ai_results/'):
+        self.debug = debug
+        self.save_path = save_path
+    def __worker(self, current_coords: str):
+        if self.debug:
+            print("Current coords:", current_coords)
+        lat, lon = current_coords.split(", ")
+        panos = streetview.search_panoramas(lat=lat, lon=lon)
+        panos_l = len(panos)
+        for i, pan in enumerate(panos, 1):
+            if self.debug:
+                print(current_coords, "->", pan.pano_id, f"{i}/{panos_l}")
+            image = streetview.get_panorama(pano_id=pan.pano_id)
+            image.save(f"{self.save_path}{current_coords}__{pan.pano_id}__000.jpg", "jpeg")
+    def download(self, coords: List[str], max_threads: int = 4):
+        if not coords:
+            return
+        with ThreadPoolExecutor(max_workers=max_threads) as executor:
+            for c in coords:
+                executor.submit(lambda: self.__worker(c))
+            executor.shutdown()
+pd = GooglePanaromaMultithreadDownloaderer()
+pd.download(["35.441125, 139.644649", "35.634721, 140.360978", "35.701562, 139.776285", "35.361453, 139.625891"])
+import vk_api
+import datetime
+import requests
+import sqlite3
+from typing import List
+def get_vk_image(url) -> bytes:
+    try:
+        response = requests.get(url)
+        if response.status_code == 200:
+            return response.content
+    except Exception:
+        pass
+def photos_in_attachment(src: List[str]) -> List[str]:
+    photos = []
+    for i in src:
+        if 'photo' in i:
+            photos.append(i.replace('photo_', ''))
+    return photos
+def main(login: str, password: str, group_id: int):
+    vk = vk_api.VkApi(login, password)
+    try:
+        vk.authorization()
+    except vk_api.AuthorizationError as error_msg:
+        print(error_msg)
+        return
+    tools = vk_api.VkTools(vk)
+    wall = tools.get_all('wall.get', 100, {'owner_id': group_id})
+    print('Posts count:', wall['count'])
+    con = sqlite3.connect('data1.sqllite')
+    cur = con.cursor()
+    i = 0
+    for post in reversed(wall['items']):
+        i = i + 1
+        print('>', i)
+        post_id = post['id']
+        poster_id = post['from_id']
+        _ = vk.method('users.get', {'user_ids': post['from_id'], 'fields': 'photo_50'})
+        try:
+            date_name = datetime.datetime.utcfromtimestamp(int(post['date'])).strftime('%Y-%m-%d %H:%M:%S') + "  " + \
+                        _[0]['first_name'] + " " + _[0]['last_name']
+        except Exception:
+            date_name = datetime.datetime.utcfromtimestamp(int(post['date'])).strftime('%Y-%m-%d %H:%M:%S') + "  Admin"
+        date = post['date']
+        likes = post['likes']['count']
+        text = post['text'].encode("utf-8", errors='ignore')
+        try:
+            poster_photo = get_vk_image(_[0]['photo_50'])
+        except Exception:
+            poster_photo = None
+        ins = []
+        if 'attachments' in post:
+            for attachment in post['attachments']:
+                if attachment['type'] == 'photo':
+                    _3 = sorted(photos_in_attachment(attachment['photo'].keys()), key=int)
+                    ins.append(get_vk_image(attachment['photo']["photo_" + _3[len(_3) - 1]]))
+        table = [post_id, poster_id, date_name, date, likes, text, poster_photo]
+        for w in range(10):
+            if 0 <= w < len(ins):
+                table.append(ins[w])
+            else:
+                table.append(None)
+        cur.execute('''INSERT INTO selfharm(post_id, poster_id, date_name, date, likes, text, poster_photo, insert_1, insert_2, insert_3, insert_4, insert_5, insert_6, insert_7, insert_8, insert_9, insert_10)
+                  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''', table)
+        con.commit()
+if __name__ == "__main__":
+    main('', '', -29177169)
+import urllib.request
+import re
+from typing import List, Tuple
+def remote_content_http_download(url, timeout: int = 15) -> str:
+    return str(urllib.request.urlopen(url, timeout=timeout).read())
+def parse_char_all(url: str, count: int) -> List[List]:  # "https://vndb.org/i296?m=0;fil=tagspoil-0.trait_inc-296;p="
+    links = []
+    for i in range(1, count):
+        text = remote_content_http_download("%s%d" % (url, i))
+        links += re.findall("tc2\"><a href=\"(.+?)\" title=\".+?\">(.+?)<\/a><b", text)
+    return links
+def get_char_detal(chars: List[List]) -> List[Tuple]:
+    new = []
+    for i in range(len(chars)):
+        text = remote_content_http_download("https://vndb.org%s" % chars[i][0])
+        m = re.search("(\/v\d+\/chars)", text).group(1)
+        try:
+            link = "https://%s" % re.search("rc=\"//(.+?)\" a", text).group(1)
+        except Exception:
+            link = ""
+        new.append((chars[i][0], chars[i][1], m, link))
+    return new
