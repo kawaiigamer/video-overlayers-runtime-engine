@@ -3,6 +3,7 @@ setlocal EnableExtensions
 
 rem Build the native CUDA <-> Direct3D 11 preview bridge (x64).
 rem Run from an "x64 Native Tools Command Prompt for VS".
+call "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
 
 where cl >nul 2>nul
 if errorlevel 1 (
