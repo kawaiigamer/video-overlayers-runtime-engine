@@ -1,4 +1,3 @@
-
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
 #include <windows.h>
@@ -36,7 +35,6 @@ typedef struct CUDA_MEMCPY2D_st {
     const void *srcHost;
     CUdeviceptr srcDevice;
     CUarray srcArray;
-    //void *reserved0; fix
     size_t srcPitch;
 
     size_t dstXInBytes, dstY;
@@ -44,7 +42,6 @@ typedef struct CUDA_MEMCPY2D_st {
     void *dstHost;
     CUdeviceptr dstDevice;
     CUarray dstArray;
-    //void *reserved1; fix
     size_t dstPitch;
 
     size_t WidthInBytes, Height;
@@ -118,9 +115,8 @@ static int cuda_load(CudaApi *a, Preview *p) {
     LOAD_CUDA(map_resources, "cuGraphicsMapResources");
     LOAD_CUDA(get_mapped_array, "cuGraphicsSubResourceGetMappedArray");
     LOAD_CUDA(unmap_resources, "cuGraphicsUnmapResources");
-    LOAD_CUDA(unregister_resource, "cuGraphicsUnregisterResource");
-	
-    //LOAD_CUDA(memcpy2d, "cuMemcpy2D"); fix
+    LOAD_CUDA(unregister_resource, "cuGraphicsUnregisterResource");	
+
 	LOAD_CUDA(memcpy2d, "cuMemcpy2D_v2");
 #undef LOAD_CUDA
     return 1;
@@ -243,6 +239,8 @@ static int create_shaders(Preview *p) {
 }
 
 static int create_shared_textures(Preview *p) {
+    /* CUDA overwrites every pixel of both textures on each present.
+       WRITE_DISCARD (2) lets the interop driver optimize this usage pattern. */
     D3D11_TEXTURE2D_DESC d;
     memset(&d, 0, sizeof(d));
     d.Width = p->width; d.Height = p->height; d.MipLevels = 1; d.ArraySize = 1;
@@ -256,11 +254,15 @@ static int create_shared_textures(Preview *p) {
     hr = ID3D11Device_CreateShaderResourceView(p->device, (ID3D11Resource *)p->tex_y, NULL, &p->srv_y);
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreateShaderResourceView(p->device, (ID3D11Resource *)p->tex_uv, NULL, &p->srv_uv);
     if (FAILED(hr)) { set_error(p, "CreateShaderResourceView", hr); return 0; }
-    if (p->cuda.register_resource((CUgraphicsResource *)&p->cuda_y, (ID3D11Resource *)p->tex_y, 0) != 0) {
-        snprintf(p->error, sizeof(p->error), "cuGraphicsD3D11RegisterResource(Y) failed"); return 0;
+    CUresult cr = p->cuda.register_resource((CUgraphicsResource *)&p->cuda_y, (ID3D11Resource *)p->tex_y, 0u);
+    if (cr != 0) {
+        snprintf(p->error, sizeof(p->error), "cuGraphicsD3D11RegisterResource(Y) failed (CUresult=%d, w=%u, h=%u)", cr, p->width, p->height);
+        return 0;
     }
-    if (p->cuda.register_resource((CUgraphicsResource *)&p->cuda_uv, (ID3D11Resource *)p->tex_uv, 0) != 0) {
-        snprintf(p->error, sizeof(p->error), "cuGraphicsD3D11RegisterResource(UV) failed"); return 0;
+    cr = p->cuda.register_resource((CUgraphicsResource *)&p->cuda_uv, (ID3D11Resource *)p->tex_uv, 0u);
+    if (cr != 0) {
+        snprintf(p->error, sizeof(p->error), "cuGraphicsD3D11RegisterResource(UV) failed (CUresult=%d)", cr);
+        return 0;
     }
     return 1;
 }

@@ -1,11 +1,14 @@
 """4K video overlay pipeline with CUDA compositor and GPU-resident NVDEC input.
 
 Pipeline stages:
-  1. CUDA preview preparation (NV12 resize/deinterleave) is mandatory for NV12 preview.
+  1. PyNvVideoCodec/NVDEC keeps file-decoded NV12 frames in GPU memory.
   2. Sparse NV12 alpha compositing runs on CUDA; overlay tables are cached on-device.
-  3. PyNvVideoCodec exposes NVDEC output as CUDA arrays; this removes FFmpeg hwdownload.
-  4. Native CUDA<->D3D11 texture interop presents NV12 through registered D3D11
-     textures and a pixel shader; CUDA-to-host preview readback is not used.
+  3. Native CUDA<->D3D11 interop presents NV12 without a host readback.
+  4. CPU remains responsible for orchestration, file I/O, Pygments/PIL text rasterization,
+     window events, and optional host-camera/FFmpeg compatibility paths.
+
+For the GPU-resident file path use --decode_backend pynvvideocodec. The legacy
+ffmpeg_host and OpenCV camera paths necessarily cross system memory.
 """
 import io
 import os
@@ -501,7 +504,8 @@ class _CudaNv12Preview:
 
 # ---------------------------------------------------------------------------
 # CUDA NV12 compositor. Overlay metadata is uploaded only when an overlay set
-# changes; each frame only updates its position and launches sparse Y/UV kernels.
+# changes; each frame updates positions and launches one fused Y+UV kernel per
+# layer (rather than separate luma and chroma launches).
 # ---------------------------------------------------------------------------
 @cuda.jit
 def _cuda_blend_nv12_luma(y_dst, active_x, active_y, active_alpha, active_y_premul, x, y):
@@ -532,6 +536,46 @@ def _cuda_blend_nv12_chroma(uv_dst, active_blocks, active_block_offsets,
             inv_alpha = 255.0 - alpha_quarter
             new_u = (active_uv_cb_premul[i] * 0.25 + old_u * inv_alpha + 127.0) / 255.0
             new_v = (active_uv_cr_premul[i] * 0.25 + old_v * inv_alpha + 127.0) / 255.0
+            uv_dst[by, bx, 0] = int(new_u)
+            uv_dst[by, bx, 1] = int(new_v)
+
+
+@cuda.jit
+def _cuda_blend_nv12_layer_fused(y_dst, uv_dst, active_x, active_y, active_alpha,
+                                active_y_premul, active_blocks, active_uv_alpha,
+                                active_uv_cb_premul, active_uv_cr_premul,
+                                x, y, uv_start, uv_count, y_count):
+    """Blend one overlay into both NV12 planes with a single kernel launch.
+
+    Luma and chroma use disjoint output allocations, so one launch can process
+    their independent sparse work queues. Launches remain ordered per overlay
+    on the compositor stream, preserving the original alpha-compositing order
+    when overlays overlap.
+    """
+    i = cuda.grid(1)
+    if i < y_count:
+        px = x + active_x[i]
+        py = y + active_y[i]
+        if 0 <= px < y_dst.shape[1] and 0 <= py < y_dst.shape[0]:
+            alpha = int(active_alpha[i])
+            old_y = int(y_dst[py, px])
+            value = (active_y_premul[i] + old_y * (255 - alpha) + 127.0) / 255.0
+            y_dst[py, px] = int(value)
+        return
+
+    chroma_i = i - y_count
+    if chroma_i < uv_count:
+        data_i = uv_start + chroma_i
+        bx = x // 2 + active_blocks[data_i, 0]
+        by = y // 2 + active_blocks[data_i, 1]
+        if 0 <= bx < uv_dst.shape[1] and 0 <= by < uv_dst.shape[0]:
+            alpha_sum = int(active_uv_alpha[data_i])
+            old_u = float(uv_dst[by, bx, 0])
+            old_v = float(uv_dst[by, bx, 1])
+            alpha_quarter = alpha_sum * 0.25
+            inv_alpha = 255.0 - alpha_quarter
+            new_u = (active_uv_cb_premul[data_i] * 0.25 + old_u * inv_alpha + 127.0) / 255.0
+            new_v = (active_uv_cr_premul[data_i] * 0.25 + old_v * inv_alpha + 127.0) / 255.0
             uv_dst[by, bx, 0] = int(new_u)
             uv_dst[by, bx, 1] = int(new_v)
 
@@ -618,7 +662,12 @@ class _CudaOverlayData:
 
 
 class _CudaNV12Compositor:
-    """CUDA compositor for host NV12 or externally-owned CUDA NV12 surfaces."""
+    """CUDA compositor for host NV12 or externally-owned CUDA NV12 surfaces.
+
+    Device path: cached overlay buffers + one fused Y/UV kernel launch per
+    overlay, ordered on one non-default stream. Host path remains compatibility
+    only and necessarily uploads/downloads the NV12 planes.
+    """
     def __init__(self):
         if not cuda.is_available():
             raise RuntimeError("CUDA compositor requested, but Numba reports no CUDA device")
@@ -647,23 +696,21 @@ class _CudaNV12Compositor:
     def _apply_device(self, y_device, uv_device, layers):
         threads = 256
         for params, x, y in layers:
-            if params.active_x.size == 0:
+            count_y = int(params.active_x.size)
+            if count_y == 0:
                 continue
             d = self._overlay(params)
-            count_y = int(params.active_x.size)
-            _cuda_blend_nv12_luma[(count_y + threads - 1) // threads, threads, self.stream](
-                y_device, d.active_x, d.active_y, d.active_alpha, d.active_y_premul, int(x), int(y)
-            )
             parity = (int(y) & 1) * 2 + (int(x) & 1)
             start = int(params.active_block_offsets[parity])
             end = int(params.active_block_offsets[parity + 1])
             count_uv = end - start
-            if count_uv > 0:
-                _cuda_blend_nv12_chroma[(count_uv + threads - 1) // threads, threads, self.stream](
-                    uv_device, d.active_blocks, d.active_block_offsets,
-                    d.active_uv_alpha, d.active_uv_cb_premul, d.active_uv_cr_premul,
-                    int(x), int(y), start, end,
-                )
+            work_items = count_y + count_uv
+            _cuda_blend_nv12_layer_fused[(work_items + threads - 1) // threads, threads, self.stream](
+                y_device, uv_device, d.active_x, d.active_y, d.active_alpha,
+                d.active_y_premul, d.active_blocks, d.active_uv_alpha,
+                d.active_uv_cb_premul, d.active_uv_cr_premul,
+                int(x), int(y), start, count_uv, count_y,
+            )
         self.stream.synchronize()
 
     def apply_device(self, y_device, uv_device, layers):
@@ -888,6 +935,9 @@ class _CudaNV12Frame:
         # lifetime to these objects, not only to DecodedFrame.
         self.source_views = tuple(source_views)
         self.shape = tuple(y_device.shape[:2])
+        # Set only after the CUDA compositor has synchronized its output stream.
+        # The D3D11 presenter can then avoid a second device-wide synchronization.
+        self._cuda_ready = False
 
     def __getitem__(self, index):
         if index == 0:
@@ -1151,6 +1201,7 @@ class _D3D11CudaPreview:
         candidates = [
             script_dir / "co_d3d11_cuda_preview.dll",
             script_dir / "code_overlayer_d3d11_cuda_preview" / "co_d3d11_cuda_preview.dll",
+            script_dir / "lib" / "co_d3d11_cuda_preview.dll",
             script_dir.parent / "code_overlayer_d3d11_cuda_preview" / "co_d3d11_cuda_preview.dll",
         ]
         candidates.extend(
@@ -1231,9 +1282,12 @@ class _D3D11CudaPreview:
             )
         y_ptr, y_pitch = self._device_plane_info(y_plane, 1)
         uv_ptr, uv_pitch = self._device_plane_info(uv_plane, 2)
-        # The NVDEC/compositor producer may use a different stream. Synchronize
-        # before native interop reads the external decoder surface.
-        cuda.synchronize()
+        # The compositor marks the frame ready after its output stream completes.
+        # Decode-only frames have no such marker and still require a producer wait.
+        # Avoiding this second device-wide barrier removes redundant serialization
+        # from the common NVDEC -> CUDA compositor -> D3D11 path.
+        if not getattr(frame, "_cuda_ready", False):
+            cuda.synchronize()
         rc = self.lib.co_preview_present(self.handle, y_ptr, y_pitch, uv_ptr, uv_pitch)
         if rc != 0:
             raise self._error("CUDA -> D3D11 present", rc)
@@ -2217,6 +2271,9 @@ class VideoEngine:
             if self._cuda_compositor is None:
                 self._cuda_compositor = _CudaNV12Compositor()
             self._cuda_compositor.apply_device(frame.y_device, frame.uv_device, layers)
+            # apply_device synchronizes the compositor stream before returning.
+            # Carry that fact with the leased NVDEC surface to the async presenter.
+            frame._cuda_ready = True
             self._gpu_transfer_seconds["upload"] += self._cuda_compositor.last_upload_seconds
             self._gpu_transfer_seconds["kernel"] += self._cuda_compositor.last_kernel_seconds
             self._gpu_transfer_seconds["readback"] += self._cuda_compositor.last_download_seconds
@@ -2462,15 +2519,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Overlay pipeline with CUDA compositor and GPU-resident NVDEC input.\nWARNING THIS ENDPOINT IS RELEVANT!")
     parser.add_argument("-c", "--camera", type=str, default=None, help="Use camera with name")
     parser.add_argument("-v", "--video", type=str, default=None, help="Path to video file")
-    parser.add_argument("-d", "--debug", type=bool, default=True, help="Default debug mode: 2 pipline performance tests")
+    parser.add_argument("-d", "--debug", action=argparse.BooleanOptionalAction, default=True, help="Run the performance test sequence")
     parser.add_argument("-a", "--attempts", type=int, default=5, help="Main test runs count")
     parser.add_argument("--overlayers", type=int, default=8)
-    parser.add_argument("--preview_scale", type=int, default=1)
+    parser.add_argument("--preview_scale", type=float, default=1)
     parser.add_argument("--preview_every_n", type=int, default=1)
     parser.add_argument("--decode_queue_size", type=int, default=8)
     parser.add_argument("--stop_at", type=int, default=1920)
-    parser.add_argument("--decode_backend", type=str, default="pynvvideocodec")
-    parser.add_argument("--use_cuda_compositor", type=bool, default=True)
+    parser.add_argument("--decode_backend", choices=("pynvvideocodec", "ffmpeg_host"), default="pynvvideocodec")
+    parser.add_argument("--gpu_id", type=int, default=0, help="CUDA/NVDEC GPU ordinal")
+    parser.add_argument("--use_cuda_compositor", action=argparse.BooleanOptionalAction, default=True)
 
     # Locations
     current_script_dir: Path = Convertors.current_script_dir()
@@ -2487,19 +2545,19 @@ if __name__ == "__main__":
     print(f"Debug test only: {args.debug}, Camera: {args.camera}")
     if args.debug:
         run_test_seq(lambda: main(_4K_60, mode="debug", preview_scale=args.preview_scale, preview_every_n=args.preview_every_n, decode_queue_size=args.decode_queue_size, stop_at=args.stop_at, storage=cashed_storage,
-                                  decode_backend=args.decode_backend, use_cuda_compositor=args.use_cuda_compositor, overlayers_count_lim=(args.overlayers, args.overlayers)), args.attempts)
+                                  decode_backend=args.decode_backend, gpu_id=args.gpu_id, use_cuda_compositor=args.use_cuda_compositor, overlayers_count_lim=(args.overlayers, args.overlayers)), args.attempts)
         sys.exit(
-            main(_4K_60, mode="debug", preview_scale=args.preview_scale, preview_every_n=999999, decode_queue_size=args.decode_queue_size, stop_at=args.stop_at, storage=cashed_storage, decode_backend=args.decode_backend,
+            main(_4K_60, mode="debug", preview_scale=args.preview_scale, preview_every_n=999999, decode_queue_size=args.decode_queue_size, stop_at=args.stop_at, storage=cashed_storage, decode_backend=args.decode_backend, gpu_id=args.gpu_id,
                  overlayers_count_lim=(args.overlayers, args.overlayers), use_cuda_compositor=args.use_cuda_compositor))
     if args.camera is not None:
         for camera in VideoEngine.get_ready_cameras():
             if args.camera in camera.name:
                 print(f"Trying use camera: {camera}")
                 sys.exit(main(camera.index, mode="debug", preview_scale=args.preview_scale, preview_every_n=args.preview_every_n, decode_queue_size=args.decode_queue_size, stop_at=args.stop_at, storage=cashed_storage,
-                              decode_backend=args.decode_backend, overlayers_count_lim=(args.overlayers, args.overlayers), use_cuda_compositor=args.use_cuda_compositor))
+                              decode_backend=args.decode_backend, gpu_id=args.gpu_id, overlayers_count_lim=(args.overlayers, args.overlayers), use_cuda_compositor=args.use_cuda_compositor))
     if args.video is not None:
         if os.path.exists(args.video):
             sys.exit(main(args.video, mode="debug", preview_scale=args.preview_scale, preview_every_n=args.preview_every_n, decode_queue_size=args.decode_queue_size, stop_at=args.stop_at, storage=cashed_storage,
-                          decode_backend=args.decode_backend, overlayers_count_lim=(args.overlayers, args.overlayers), use_cuda_compositor=args.use_cuda_compositor))
+                          decode_backend=args.decode_backend, gpu_id=args.gpu_id, overlayers_count_lim=(args.overlayers, args.overlayers), use_cuda_compositor=args.use_cuda_compositor))
         else:
             print(f"Video file not found: {args.video}")
